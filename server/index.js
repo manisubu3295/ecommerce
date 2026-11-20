@@ -42,6 +42,10 @@ const databaseUrl = process.env.DATABASE_URL || 'postgresql://postgres:postgres@
 // machine usually has none, so DATABASE_SSL=false opts out.
 const databaseSsl = process.env.DATABASE_SSL ? process.env.DATABASE_SSL === 'true' : isProduction;
 const pool = new Pool({ connectionString: databaseUrl, max: 10, ssl: databaseSsl ? { rejectUnauthorized: false } : undefined });
+// An idle pooled connection dropped by Postgres (restart, failover, network
+// blip) is emitted here; without a listener Node treats it as fatal and the
+// whole server exits. The pool replaces the connection on next use.
+pool.on('error', (error) => console.error('PostgreSQL idle connection lost:', error.message));
 
 if (process.env.TRUST_PROXY) {
   app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : process.env.TRUST_PROXY);
@@ -92,7 +96,9 @@ const mediaUpload = multer({
   fileFilter: (req, file, callback) => callback(null, Object.prototype.hasOwnProperty.call(MEDIA_TYPE_EXTENSIONS, file.mimetype)),
 });
 
-app.use(express.json({ limit: '12mb' }));
+// The Razorpay webhook signature is an HMAC of the exact bytes Razorpay sent,
+// so keep the raw body for that one route.
+app.use(express.json({ limit: '12mb', verify: (req, res, buf) => { if (req.originalUrl === '/api/webhooks/razorpay') req.rawBody = buf; } }));
 // Razorpay's redirect checkout (redirect: true) posts the payment result back
 // as a browser form submission, not JSON.
 app.use(express.urlencoded({ extended: false }));
@@ -133,6 +139,9 @@ const lookupLimiter = createRateLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
 const contactLimiter = createRateLimiter({ max: 5, windowMs: 15 * 60 * 1000 });
 const reviewLimiter = createRateLimiter({ max: 5, windowMs: 15 * 60 * 1000 });
 const customerAuthLimiter = createRateLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
+// Each checkout reserves stock for 30 minutes and opens a Razorpay order, so
+// one visitor can't hoard the shelf by starting checkouts in a loop.
+const checkoutLimiter = createRateLimiter({ max: 20, windowMs: 15 * 60 * 1000 });
 
 async function initDatabase() {
   await pool.query(`
@@ -495,6 +504,10 @@ async function restoreStock(client, items) {
   }
 }
 
+// Every Razorpay call has a deadline: checkout holds a database connection and
+// product row locks while it waits, so a hung request must not pin them.
+const RAZORPAY_TIMEOUT_MS = 15 * 1000;
+const RAZORPAY_REFUND_TIMEOUT_MS = 30 * 1000;
 const razorpayAuth = () => `Basic ${Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString('base64')}`;
 
 // Asks Razorpay whether a gateway order was actually paid. A shopper can pay
@@ -503,7 +516,7 @@ const razorpayAuth = () => `Basic ${Buffer.from(`${process.env.RAZORPAY_KEY_ID}:
 async function razorpayPaymentStatus(gatewayOrderId) {
   if (!gatewayOrderId || !process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) return { state: 'none' };
   try {
-    const response = await fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(gatewayOrderId)}/payments`, { headers: { Authorization: razorpayAuth() } });
+    const response = await fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(gatewayOrderId)}/payments`, { headers: { Authorization: razorpayAuth() }, signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS) });
     if (!response.ok) return { state: 'unknown' };
     const payments = (await response.json()).items || [];
     const captured = payments.find((payment) => payment.status === 'captured');
@@ -536,6 +549,9 @@ async function releaseExpiredPendingOrders() {
         await client.query('UPDATE orders SET payload = $1 WHERE id = $2', [confirmedOrder, order.id]);
       } else {
         await restoreStock(client, order.items);
+        // The coupon use was counted when checkout started; an abandoned,
+        // never-paid checkout gives it back.
+        if (order.couponCode) await client.query('UPDATE coupons SET used_count = GREATEST(used_count - 1, 0) WHERE code = $1', [order.couponCode]);
         await client.query('UPDATE orders SET payload = $1 WHERE id = $2', [addHistory({ ...order, status: 'cancelled', cancelReason: 'payment_timeout', stockReleased: true, cancelledAt: new Date().toISOString() }, 'cancelled'), order.id]);
       }
       await client.query('COMMIT');
@@ -553,12 +569,36 @@ async function releaseExpiredPendingOrders() {
 // check (only its hash is stored), so the email points to Track Order instead.
 function orderConfirmationEmail(order, accessToken) {
   const trackLine = accessToken ? siteUrl(`/order-success?order=${order.id}&access=${accessToken}`) : `${siteUrl('/track-order')} (use your email and mobile number)`;
-  const invoiceLine = order.invoice?.seller && accessToken ? `\n\nYour invoice ${order.invoice.number}: ${siteUrl(`/api/orders/${order.id}/invoice?access=${accessToken}`)}` : '';
+  const invoiceLine = !isInvoiceIssued(order) ? '' : accessToken
+    ? `\n\nYour invoice ${order.invoice.number}: ${siteUrl(`/api/orders/${order.id}/invoice?access=${accessToken}`)} (also attached)`
+    : `\n\nYour invoice ${order.invoice.number} is attached to this email.`;
   return {
     to: order.customer?.email,
     subject: `Order ${order.id} confirmed — ${SITE_CONFIG.name}`,
     text: `Hi ${order.customer?.name || 'there'},\n\nYour order ${order.id} is confirmed. Total: ${SITE_CONFIG.currency} ${Number(order.total).toFixed(2)}.\n\nTrack it any time: ${trackLine}${invoiceLine}\n\nThank you for shopping with ${SITE_CONFIG.name}.`,
+    // The invoice goes with every confirmation, however the payment was
+    // confirmed (browser, webhook or background check) — the webhook and the
+    // background check have no access token to build a link from.
+    attachments: isInvoiceIssued(order) ? [{ filename: `invoice-${order.invoice.number.replace(/[^\w-]+/g, '-')}.html`, content: renderInvoiceHtml(order.invoice), contentType: 'text/html' }] : undefined,
   };
+}
+
+// Shipped / delivered notices, shared by the admin order screen and the
+// courier webhook so both send the same email with the tracking details.
+function shipmentEmail(order) {
+  const tracking = order.trackingNumber
+    ? `\n\nCourier: ${order.carrier || 'courier'}\nTracking number: ${order.trackingNumber}${order.trackingUrl ? `\nTrack your parcel: ${order.trackingUrl}` : ''}`
+    : '';
+  const delivered = order.status === 'delivered';
+  return {
+    to: order.customer?.email,
+    subject: delivered ? `Your order ${order.id} has been delivered — ${SITE_CONFIG.name}` : `Your order ${order.id} has shipped — ${SITE_CONFIG.name}`,
+    text: `Hi ${order.customer?.name || 'there'},\n\n${delivered ? `Your order ${order.id} has been delivered. We hope you love it!` : `Good news — your order ${order.id} is on the way.`}${tracking}\n\nOrder status: ${siteUrl('/track-order')} (use your email and mobile number)\n\nThank you for shopping with ${SITE_CONFIG.name}.`,
+  };
+}
+
+function notifyShipmentChange(previous, order) {
+  if (order.customer?.email && ['shipped', 'delivered'].includes(order.status) && previous.status !== order.status) sendMail(shipmentEmail(order));
 }
 
 // --- Invoices ---
@@ -669,7 +709,11 @@ async function recordRefund(client, order, { amount, method, reference = '', not
       method: 'POST',
       headers: { Authorization: razorpayAuth(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ amount: Math.round(value * 100), notes: { order_id: order.id } }),
-    }).catch(() => null);
+      signal: AbortSignal.timeout(RAZORPAY_REFUND_TIMEOUT_MS),
+    }).catch((error) => {
+      if (error?.name === 'TimeoutError') throw Object.assign(new Error('Razorpay didn’t answer in time. Check the payment in the Razorpay Dashboard before trying the refund again.'), { statusCode: 502 });
+      return null;
+    });
     const body = response ? await response.json().catch(() => ({})) : {};
     if (!response?.ok) throw Object.assign(new Error(`Razorpay didn’t accept the refund${body.error?.description ? `: ${body.error.description}` : ''}. Nothing was refunded.`), { statusCode: 502 });
     razorpayRefundId = body.id;
@@ -729,16 +773,22 @@ async function recordRefund(client, order, { amount, method, reference = '', not
 // and issues its invoice in one transaction (row-locked, so two confirmations
 // racing each other can't both issue an invoice).
 async function markOrderPaid(orderId, paymentId, signature) {
+  return settleOrderPayment(orderId, paymentId, (order) => verifyRazorpaySignature(order.gatewayOrderId, paymentId, signature));
+}
+
+// `isAuthentic(order)` decides, under the row lock, whether this payment
+// really belongs to the order (checkout signature, or a verified webhook).
+async function settleOrderPayment(orderId, paymentId, isAuthentic, extra = {}) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const result = await client.query('SELECT payload FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
     const order = result.rows[0]?.payload;
-    if (!order || order.status !== 'pending_payment' || !verifyRazorpaySignature(order.gatewayOrderId, paymentId, signature)) {
+    if (!order || order.status !== 'pending_payment' || !isAuthentic(order)) {
       await client.query('ROLLBACK');
       return { order, confirmed: false };
     }
-    const paid = await issueInvoice(client, addHistory({ ...order, status: 'processing', paymentId, paidAt: new Date().toISOString() }, 'paid'));
+    const paid = await issueInvoice(client, addHistory({ ...order, status: 'processing', paymentId, paidAt: new Date().toISOString(), ...extra }, 'paid'));
     await client.query('UPDATE orders SET payload = $1 WHERE id = $2', [paid, orderId]);
     await client.query('COMMIT');
     return { order: paid, confirmed: true };
@@ -1433,10 +1483,16 @@ app.put('/api/admin/products/:id', requireAdmin, asyncHandler(async (req, res) =
 }));
 
 app.post('/api/admin/products', requireAdmin, asyncHandler(async (req, res) => {
-  const id = Date.now();
-  const product = { ...req.body, id, slug: req.body.slug || String(req.body.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') };
-  await pool.query('INSERT INTO products (id, slug, payload) VALUES ($1, $2, $3)', [id, product.slug, product]);
-  res.status(201).json(product);
+  const slug = req.body.slug || String(req.body.name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+  // Ids are millisecond timestamps; two products added in the same
+  // millisecond (two admins, a bulk import) would collide, so take the next
+  // free one. A slug clash still reports the duplicate-address message.
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const product = { ...req.body, id: Date.now() + attempt, slug };
+    const result = await pool.query('INSERT INTO products (id, slug, payload) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING', [product.id, slug, product]);
+    if (result.rowCount) return res.status(201).json(product);
+  }
+  res.status(503).json({ error: 'Please try adding the product again.' });
 }));
 
 app.delete('/api/admin/products/:id', requireAdmin, asyncHandler(async (req, res) => {
@@ -1575,9 +1631,7 @@ app.patch('/api/admin/orders/:id', requireAdmin, asyncHandler(async (req, res) =
 
   // Notify the customer on the transitions they actually care about.
   if (order.customer?.email) {
-    if (req.body.status === 'shipped' && previous.status !== 'shipped') {
-      sendMail({ to: order.customer.email, subject: `Your order ${order.id} has shipped`, text: `Good news — your order is on the way.${order.trackingNumber ? ` Tracking (${order.carrier || 'courier'}): ${order.trackingNumber}${order.trackingUrl ? ` — ${order.trackingUrl}` : ''}` : ''}` });
-    }
+    notifyShipmentChange(previous, order);
     if (req.body.returnRequest?.status && ['approved', 'rejected'].includes(req.body.returnRequest.status) && previous.returnRequest?.status !== req.body.returnRequest.status) {
       sendMail({ to: order.customer.email, subject: `Update on your return request — order ${order.id}`, text: `Your return request has been ${req.body.returnRequest.status}.` });
     }
@@ -1681,6 +1735,7 @@ async function resolveOptionalCustomerId(req) {
 }
 
 app.post('/api/checkout/init', asyncHandler(async (req, res) => {
+  if (!checkoutLimiter.consume(req.ip)) return res.status(429).json({ error: 'Too many checkout attempts. Please try again shortly.' });
   const { items, customer, couponCode } = req.body || {};
   // Same rules the checkout form applies, enforced here so nothing bypasses them.
   const { address: shippingAddress, errors } = validateAddress(customer?.shippingAddress || {}, SHIP_COUNTRIES);
@@ -1688,6 +1743,16 @@ app.post('/api/checkout/init', asyncHandler(async (req, res) => {
   if (!EMAIL_PATTERN.test(email)) errors.email = 'Enter a valid email address.';
   if (Object.keys(errors).length) return res.status(400).json({ error: firstError(errors), fields: errors });
   const customerId = await resolveOptionalCustomerId(req);
+  const usesGateway = Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET);
+  if (!usesGateway && !allowDemoCheckout) return res.status(503).json({ error: 'Live payment gateway is not configured.' });
+
+  // Step 1 (short transaction): reserve stock, count the coupon and save the
+  // order. Razorpay is called only after COMMIT, so a slow gateway never holds
+  // a pooled connection or the product row locks other shoppers are waiting on.
+  const accessToken = crypto.randomBytes(24).toString('hex');
+  let order;
+  let storedOrder;
+  let totals;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -1705,28 +1770,17 @@ app.post('/api/checkout/init', asyncHandler(async (req, res) => {
         return res.status(400).json({ error: error.message });
       }
     }
-    const totals = calculateOrderTotals({ items: normalizedItems, taxRatePercent: pricing.taxRatePercent, shippingFee: pricing.shippingFee, freeShippingThreshold: pricing.freeShippingThreshold, discountAmount: couponResult?.discountAmount || 0 });
+    totals = calculateOrderTotals({ items: normalizedItems, taxRatePercent: pricing.taxRatePercent, shippingFee: pricing.shippingFee, freeShippingThreshold: pricing.freeShippingThreshold, discountAmount: couponResult?.discountAmount || 0 });
     if (couponResult) await client.query('UPDATE coupons SET used_count = used_count + 1 WHERE id = $1', [couponResult.coupon.id]);
 
-    const newOrderId = generateOrderId();
-    let gatewayOrder = null;
-    if (process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
-      const response = await fetch('https://api.razorpay.com/v1/orders', { method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString('base64')}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: Math.round(totals.total * 100), currency: process.env.RAZORPAY_CURRENCY || SITE_CONFIG.currency, receipt: newOrderId }) });
-      if (!response.ok) { await client.query('ROLLBACK'); return res.status(502).json({ error: 'Payment provider could not create an order.' }); }
-      gatewayOrder = await response.json();
-    } else if (!allowDemoCheckout) {
-      await client.query('ROLLBACK');
-      return res.status(503).json({ error: 'Live payment gateway is not configured.' });
-    }
-
-    const accessToken = crypto.randomBytes(24).toString('hex');
-    const status = gatewayOrder ? 'pending_payment' : 'processing';
-    const order = {
-      id: newOrderId,
+    const status = usesGateway ? 'pending_payment' : 'processing';
+    order = {
+      id: generateOrderId(),
       createdAt: new Date().toISOString(),
       status,
-      paymentMethod: gatewayOrder ? 'razorpay' : 'demo',
-      gatewayOrderId: gatewayOrder?.id || null,
+      paymentMethod: usesGateway ? 'razorpay' : 'demo',
+      // Filled in once Razorpay has created its order (step 2).
+      gatewayOrderId: null,
       customerId,
       // `address` (formatted text) and `phone` stay top-level for the admin,
       // invoices and order lookup; `shippingAddress` keeps the parts.
@@ -1744,30 +1798,65 @@ app.post('/api/checkout/init', asyncHandler(async (req, res) => {
     // Online payments get their invoice when payment is confirmed. Demo
     // checkout (local development only) has no payment step, so it's issued now.
     order.statusHistory = [{ status: 'placed', at: order.createdAt }];
-    const storedOrder = status === 'processing' ? await issueInvoice(client, addHistory({ ...order, paidAt: order.createdAt }, 'paid', order.createdAt)) : order;
+    storedOrder = status === 'processing' ? await issueInvoice(client, addHistory({ ...order, paidAt: order.createdAt }, 'paid', order.createdAt)) : order;
     await client.query('INSERT INTO orders (id, payload, created_at) VALUES ($1, $2, $3)', [order.id, storedOrder, order.createdAt]);
     await client.query('COMMIT');
-
-    if (status === 'processing') sendMail(orderConfirmationEmail(storedOrder, accessToken));
-
-    res.status(201).json({
-      orderId: order.id,
-      accessToken,
-      status: order.status,
-      requiresPayment: !!gatewayOrder,
-      gatewayOrderId: gatewayOrder?.id,
-      amount: gatewayOrder ? Math.round(totals.total * 100) : undefined,
-      currency: process.env.RAZORPAY_CURRENCY || SITE_CONFIG.currency,
-      total: totals.total,
-      discount: totals.discount,
-    });
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
   } finally {
     client.release();
   }
+
+  // Step 2: open the Razorpay order. If that fails, undo step 1 so the shopper
+  // can simply try again; if the server dies in between, the 30-minute cleanup
+  // releases the order (it has no gateway order, so it can't have been paid).
+  let gatewayOrder = null;
+  if (usesGateway) {
+    const response = await fetch('https://api.razorpay.com/v1/orders', { method: 'POST', headers: { Authorization: razorpayAuth(), 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: Math.round(totals.total * 100), currency: process.env.RAZORPAY_CURRENCY || SITE_CONFIG.currency, receipt: order.id }), signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS) }).catch(() => null);
+    gatewayOrder = response?.ok ? await response.json().catch(() => null) : null;
+    if (!gatewayOrder?.id) {
+      await discardUnstartedCheckout(order.id);
+      return res.status(502).json({ error: 'Payment provider could not create an order.' });
+    }
+    await pool.query(`UPDATE orders SET payload = jsonb_set(payload, '{gatewayOrderId}', to_jsonb($1::text)) WHERE id = $2`, [gatewayOrder.id, order.id]);
+  } else {
+    sendMail(orderConfirmationEmail(storedOrder, accessToken));
+  }
+
+  res.status(201).json({
+    orderId: order.id,
+    accessToken,
+    status: order.status,
+    requiresPayment: !!gatewayOrder,
+    gatewayOrderId: gatewayOrder?.id,
+    amount: gatewayOrder ? Math.round(totals.total * 100) : undefined,
+    currency: process.env.RAZORPAY_CURRENCY || SITE_CONFIG.currency,
+    total: totals.total,
+    discount: totals.discount,
+  });
 }));
+
+// Reverses checkout step 1 when Razorpay couldn't open a payment: stock and
+// the coupon use go back, and the order disappears as if never started.
+async function discardUnstartedCheckout(orderId) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query('SELECT payload FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+    const order = result.rows[0]?.payload;
+    if (!order || order.status !== 'pending_payment' || order.gatewayOrderId) { await client.query('ROLLBACK'); return; }
+    await restoreStock(client, order.items);
+    if (order.couponCode) await client.query('UPDATE coupons SET used_count = GREATEST(used_count - 1, 0) WHERE code = $1', [order.couponCode]);
+    await client.query('DELETE FROM orders WHERE id = $1', [orderId]);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Could not undo checkout', orderId, error.message);
+  } finally {
+    client.release();
+  }
+}
 
 function verifyRazorpaySignature(gatewayOrderId, paymentId, signature) {
   if (!gatewayOrderId || !paymentId || !signature || !process.env.RAZORPAY_KEY_SECRET) return false;
@@ -1921,19 +2010,69 @@ app.post('/api/orders/:id/requests', asyncHandler(async (req, res) => {
   res.status(201).json(request);
 }));
 
+// Razorpay → server notice that a payment was captured. Confirms the order
+// even when the shopper's browser never made it back to /callback (tab
+// closed, network dropped). Anything we don't act on still gets a 200 so
+// Razorpay doesn't keep retrying it; a thrown error returns 500 and Razorpay
+// retries later.
+app.post('/api/webhooks/razorpay', asyncHandler(async (req, res) => {
+  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  const signature = req.headers['x-razorpay-signature'];
+  if (!secret || !req.rawBody || typeof signature !== 'string') return res.status(401).json({ error: 'Invalid Razorpay webhook signature.' });
+  const expected = crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');
+  if (signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature))) {
+    return res.status(401).json({ error: 'Invalid Razorpay webhook signature.' });
+  }
+
+  const { event, payload } = req.body || {};
+  const payment = payload?.payment?.entity;
+  if (!['payment.captured', 'order.paid'].includes(event) || payment?.status !== 'captured' || !payment.order_id) return res.json({ ignored: true });
+  const result = await pool.query(`SELECT id FROM orders WHERE payload->>'gatewayOrderId' = $1`, [payment.order_id]);
+  if (!result.rowCount) return res.json({ ignored: true });
+
+  const { order, confirmed } = await settleOrderPayment(result.rows[0].id, payment.id, (candidate) => candidate.gatewayOrderId === payment.order_id, { confirmedBy: 'webhook' });
+  if (confirmed) sendMail(orderConfirmationEmail(order, null));
+  else if (order && order.status === 'cancelled' && order.paymentId !== payment.id) console.error(`Razorpay captured payment ${payment.id} for cancelled order ${order.id} — refund it from the Razorpay Dashboard.`);
+  res.json({ ok: true });
+}));
+
 app.post('/api/webhooks/courier', asyncHandler(async (req, res) => {
   const suppliedSecret = req.headers['x-courier-webhook-secret'];
-  if (!process.env.COURIER_WEBHOOK_SECRET || suppliedSecret !== process.env.COURIER_WEBHOOK_SECRET) return res.status(401).json({ error: 'Invalid courier webhook signature.' });
+  const expectedSecret = process.env.COURIER_WEBHOOK_SECRET;
+  if (!expectedSecret || typeof suppliedSecret !== 'string' || suppliedSecret.length !== expectedSecret.length || !crypto.timingSafeEqual(Buffer.from(suppliedSecret), Buffer.from(expectedSecret))) {
+    return res.status(401).json({ error: 'Invalid courier webhook signature.' });
+  }
   const { orderId, trackingNumber, trackingUrl, carrier, status } = req.body || {};
   if (!orderId || !status) return res.status(400).json({ error: 'orderId and status are required.' });
-  const result = await pool.query('SELECT payload FROM orders WHERE id = $1', [orderId]);
-  if (!result.rowCount) return res.status(404).json({ error: 'Order not found.' });
-  const previous = result.rows[0].payload;
-  const order = { ...previous, status, carrier: carrier || previous.carrier, trackingNumber: trackingNumber || previous.trackingNumber, trackingUrl: trackingUrl || previous.trackingUrl };
-  await pool.query('UPDATE orders SET payload = $1 WHERE id = $2', [order, orderId]);
-  if (order.customer?.email && status === 'shipped' && previous.status !== 'shipped') {
-    sendMail({ to: order.customer.email, subject: `Your order ${order.id} has shipped`, text: `Good news — your order is on the way.${order.trackingNumber ? ` Tracking (${order.carrier || 'courier'}): ${order.trackingNumber}${order.trackingUrl ? ` — ${order.trackingUrl}` : ''}` : ''}` });
+  // A courier can only move a parcel along (shipped → delivered); cancelling,
+  // refunding and restocking stay with the admin screen.
+  if (!['shipped', 'delivered'].includes(status)) return res.status(400).json({ error: 'status must be shipped or delivered.' });
+  const client = await pool.connect();
+  let previous;
+  let order;
+  try {
+    await client.query('BEGIN');
+    const result = await client.query('SELECT payload FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+    if (!result.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Order not found.' }); }
+    previous = result.rows[0].payload;
+    if (!['processing', 'shipped', 'delivered'].includes(previous.status)) { await client.query('ROLLBACK'); return res.status(409).json({ error: `Order is ${previous.status}.` }); }
+    if (previous.status === 'delivered' && status === 'shipped') { await client.query('ROLLBACK'); return res.json({ id: orderId, status: previous.status }); }
+    order = { ...previous, status, carrier: carrier || previous.carrier, trackingNumber: trackingNumber || previous.trackingNumber, trackingUrl: trackingUrl || previous.trackingUrl };
+    if (status !== previous.status) {
+      const now = new Date().toISOString();
+      order.items = (order.items || []).map((item) => (['returned', 'delivered', status].includes(item.fulfillmentStatus) ? item : { ...item, fulfillmentStatus: status, fulfillmentUpdatedAt: now }));
+      if (status === 'delivered') order = addHistory(order, 'shipped', now);
+      order = addHistory(order, status, now);
+    }
+    await client.query('UPDATE orders SET payload = $1 WHERE id = $2', [order, orderId]);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
   }
+  notifyShipmentChange(previous, order);
   res.json({ id: orderId, status: order.status });
 }));
 

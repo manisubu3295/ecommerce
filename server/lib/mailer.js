@@ -35,12 +35,12 @@ function getTransporter() {
  * Fire-and-forget-safe: never throws. Returns { sent: boolean, reason?: string }
  * so callers can log without needing a try/catch at every call site.
  */
-export async function sendMail({ to, subject, text, html }) {
+export async function sendMail({ to, subject, text, html, attachments }) {
   if (!to) return { sent: false, reason: 'no_recipient' };
   const client = getTransporter();
   if (!client) return { sent: false, reason: 'not_configured' };
   try {
-    await client.sendMail({ from: process.env.SMTP_FROM || process.env.SMTP_USER, to, subject, text, html });
+    await client.sendMail({ from: process.env.SMTP_FROM || process.env.SMTP_USER, to, subject, text, html, attachments });
     return { sent: true };
   } catch (error) {
     console.error('Email send failed:', error.message);
