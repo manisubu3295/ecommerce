@@ -13,7 +13,10 @@ if (!email) {
   process.exit(1);
 }
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : undefined });
+// Same TLS rule as the server: on in production unless DATABASE_SSL=false
+// (a database on the same machine usually has no TLS).
+const databaseSsl = process.env.DATABASE_SSL ? process.env.DATABASE_SSL === 'true' : process.env.NODE_ENV === 'production';
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, ssl: databaseSsl ? { rejectUnauthorized: false } : undefined });
 try {
   const temporaryPassword = generateTempPassword();
   const expiresAt = new Date(Date.now() + TEMP_PASSWORD_TTL_HOURS * 60 * 60 * 1000);
