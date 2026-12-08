@@ -74,7 +74,7 @@ export default function OrderSuccess() {
             {orderStatus && (
               <div className="mb-10 border border-current/10 p-5 text-left">
                 <p className="text-xs uppercase tracking-widest opacity-50 mb-5">Fulfillment status</p>
-                <OrderStatusTimeline status={orderStatus.status} history={orderStatus.statusHistory} />
+                <OrderStatusTimeline status={orderStatus.status} history={orderStatus.statusHistory} cancelNote={orderStatus.cancelNote} refundStatus={orderStatus.refundStatus} />
                 {orderStatus.invoice?.seller && <a href={`/api/orders/${encodeURIComponent(orderId)}/invoice?access=${encodeURIComponent(accessToken)}`} target="_blank" rel="noopener" className="inline-block mt-6 text-sm font-semibold underline underline-offset-4">Download invoice {orderStatus.invoice.number}</a>}
                 {orderStatus.trackingNumber && <p className="mt-6 text-sm">{orderStatus.carrier || 'Courier'}: {orderStatus.trackingUrl ? <a className="underline" href={orderStatus.trackingUrl} target="_blank" rel="noreferrer">{orderStatus.trackingNumber}</a> : orderStatus.trackingNumber}</p>}
                 {Array.isArray(orderStatus.items) && orderStatus.items.length > 0 && (

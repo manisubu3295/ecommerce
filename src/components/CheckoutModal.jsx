@@ -37,9 +37,13 @@ export default function CheckoutModal() {
   const { customer: account, accountsEnabled } = useCustomerAuth();
   // Signed-out shoppers first choose: sign in, or carry on as a guest.
   const [guest, setGuest] = useState(false);
-  const { cartTotals, isCheckoutOpen, setIsCheckoutOpen, paymentStatus, setPaymentStatus, startCheckout, finalizeOrder } = useCart();
+  const { totalsFor, shippingAtCheckout, cart, isCheckoutOpen, setIsCheckoutOpen, paymentStatus, setPaymentStatus, startCheckout, finalizeOrder } = useCart();
   const [email, setEmail] = useState('');
   const [address, setAddress] = useState(emptyShippingAddress);
+  // Shipping depends on where it's going: recalculated as the country/state change.
+  const cartTotals = totalsFor(address);
+  const addressPlace = [address.state, COUNTRIES[address.country]?.name].filter(Boolean).join(', ');
+  const needsState = shippingAtCheckout && Boolean(COUNTRIES[address.country]?.states) && !address.state;
   const [errors, setErrors] = useState({});
   const [submitted, setSubmitted] = useState(false);
   const [savedAddresses, setSavedAddresses] = useState([]);
@@ -250,6 +254,20 @@ export default function CheckoutModal() {
                 </div>
                 <AddressFields value={address} onChange={updateAddress} errors={errors} idPrefix="checkout" inputClassName={inputClass} labelClassName={labelClass} />
                 {account && <label className="flex items-center gap-2 text-sm text-gray-700"><input type="checkbox" checked={saveToAccount} onChange={(event) => setSaveToAccount(event.target.checked)} /> Save this address to my account</label>}
+              </section>
+
+              <section aria-labelledby="checkout-summary-title" className="rounded border border-gray-200 bg-gray-50 px-4 py-3 text-sm">
+                <h3 id="checkout-summary-title" className="sr-only">Order summary</h3>
+                <dl className="space-y-1.5">
+                  <div className="flex justify-between"><dt className="text-gray-600">Items ({cart.reduce((sum, item) => sum + item.qty, 0)})</dt><dd>{formatCurrency(cartTotals.subtotal)}</dd></div>
+                  {cartTotals.discount > 0 && <div className="flex justify-between text-emerald-700"><dt>Discount</dt><dd>-{formatCurrency(cartTotals.discount)}</dd></div>}
+                  <div className="flex justify-between">
+                    <dt className="text-gray-600">Shipping{addressPlace && !needsState ? ` to ${addressPlace}` : ''}</dt>
+                    <dd>{needsState ? <span className="text-gray-500">Select your state</span> : cartTotals.shipping > 0 ? formatCurrency(cartTotals.shipping) : 'Free'}</dd>
+                  </div>
+                  {cartTotals.tax > 0 && <div className="flex justify-between"><dt className="text-gray-600">Tax</dt><dd>{formatCurrency(cartTotals.tax)}</dd></div>}
+                  <div className="flex justify-between border-t border-gray-200 pt-2 text-base font-semibold"><dt>Total</dt><dd aria-live="polite">{formatCurrency(cartTotals.total)}</dd></div>
+                </dl>
               </section>
 
               <section className="space-y-3">

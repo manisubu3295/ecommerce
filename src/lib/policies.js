@@ -1,3 +1,4 @@
+import { hasLocationRates } from './pricing.js';
 // Store-policy numbers shared by the policy pages, FAQ, trust bar and the
 // admin's settings check — so what the shop promises is stated in one place.
 export const POLICY_DEFAULTS = {
@@ -34,6 +35,7 @@ export function shippingPromise(pricing = {}, formatCurrency) {
   // Whole-rupee amounts read better without ".00" in a headline.
   const money = (value) => formatCurrency(value).replace(/\.00$/, '');
   const fee = Number(pricing.shippingFee) || 0;
+  if (hasLocationRates(pricing)) return pricing.freeShippingThreshold ? `Free shipping over ${money(pricing.freeShippingThreshold)}` : 'Shipping by location';
   if (!fee) return 'Free shipping';
   if (pricing.freeShippingThreshold) return `Free shipping over ${money(pricing.freeShippingThreshold)}`;
   return `${money(fee)} shipping`;

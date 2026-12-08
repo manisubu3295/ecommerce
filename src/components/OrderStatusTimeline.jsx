@@ -1,6 +1,7 @@
 import React from 'react';
 import { Check, X } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext.jsx';
+import { formatCurrency } from '../data/siteConfig.js';
 
 const STEPS = [
   { key: 'placed', label: 'Ordered' },
@@ -13,7 +14,17 @@ const shortDate = (iso) => new Date(iso).toLocaleDateString(undefined, { day: 'n
 
 // `history` is the order's statusHistory ([{ status, at }]); when present,
 // each completed step shows the date it happened.
-export default function OrderStatusTimeline({ status, history = [] }) {
+// What the customer is told about their money after a cancellation.
+function refundMessage(refund) {
+  if (!refund) return null;
+  if (refund.state === 'pending') return `Your refund of ${formatCurrency(refund.amount)} is being processed. We’ll email you as soon as it’s sent.`;
+  const how = refund.method === 'razorpay' ? ' to your original payment method (it can take 5–7 working days to show up)' : '';
+  return refund.state === 'refunded'
+    ? `${formatCurrency(refund.amount)} refunded${how}${refund.at ? ` on ${shortDate(refund.at)}` : ''}.`
+    : `${formatCurrency(refund.amount)} of ${formatCurrency(refund.total)} refunded${how}${refund.at ? ` on ${shortDate(refund.at)}` : ''}.`;
+}
+
+export default function OrderStatusTimeline({ status, history = [], cancelNote = null, refundStatus = null }) {
   const { theme } = useTheme();
   const when = Object.fromEntries(history.map((event) => [event.status, event.at]));
 
@@ -23,7 +34,11 @@ export default function OrderStatusTimeline({ status, history = [] }) {
         <div className="w-8 h-8 rounded-full bg-red-50 flex items-center justify-center shrink-0">
           <X size={16} />
         </div>
-        <p className="font-semibold text-sm">This order was cancelled{when.cancelled ? ` on ${shortDate(when.cancelled)}` : ''}.</p>
+        <div>
+          <p className="font-semibold text-sm">This order was cancelled{when.cancelled ? ` on ${shortDate(when.cancelled)}` : ''}.</p>
+          {cancelNote && <p className="text-sm text-current opacity-70 mt-1" style={{ color: 'inherit' }}>Reason: {cancelNote}</p>}
+          {refundStatus && <p className={`text-sm mt-1 font-medium ${refundStatus.state === 'pending' ? 'text-amber-700' : 'text-emerald-700'}`}>{refundMessage(refundStatus)}</p>}
+        </div>
       </div>
     );
   }

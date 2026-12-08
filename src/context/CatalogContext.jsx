@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { getCatalog } from '../data/products.js';
 
 const CatalogContext = createContext(null);
@@ -25,8 +25,11 @@ export function CatalogProvider({ children }) {
     }
   });
 
-  useEffect(() => {
-    fetch('/api/catalog')
+  // True once the server has answered (or failed to), so the store gate
+  // decides on the live opening setting rather than a cached one.
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+
+  const load = useCallback(() => fetch('/api/catalog')
       .then((response) => response.ok ? response.json() : null)
       .then((data) => {
         if (!data) return;
@@ -45,10 +48,12 @@ export function CatalogProvider({ children }) {
       })
       .catch(() => {
         // The local catalog remains available when the API is offline.
-      });
-  }, []);
+      })
+      .finally(() => setSettingsLoaded(true)), []);
 
-  return <CatalogContext.Provider value={{ products, categories, settings }}>{children}</CatalogContext.Provider>;
+  useEffect(() => { load(); }, [load]);
+
+  return <CatalogContext.Provider value={{ products, categories, settings, settingsLoaded, refreshSettings: load }}>{children}</CatalogContext.Provider>;
 }
 
 export function useCatalog() {

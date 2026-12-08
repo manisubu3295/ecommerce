@@ -155,7 +155,7 @@ function OrderDetail({ order, theme, onBack, onUpdated }) {
     {order.status === 'cancelled' && order.cancelReason === 'payment_timeout' && <p className="mt-6 text-sm opacity-70">This order was cancelled because payment wasn’t completed.</p>}
 
     <section className="mt-10 border border-current/10 p-5 sm:p-6" aria-label="Order progress">
-      <OrderStatusTimeline status={order.status} history={order.statusHistory} />
+      <OrderStatusTimeline status={order.status} history={order.statusHistory} cancelNote={order.cancelNote} refundStatus={order.refundStatus} />
     </section>
 
     <section className="mt-6 border border-current/10 p-5 sm:p-6" aria-labelledby="shipping-title">

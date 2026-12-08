@@ -69,8 +69,8 @@ export default function Home() {
           </div>
           <div className="px-4 sm:px-6 lg:px-8 py-8 lg:py-10">
             <p className="text-[10px] uppercase tracking-[0.3em] opacity-50 mb-4">Shop by silhouette</p>
-            <div className="flex flex-wrap gap-x-5 gap-y-3 text-sm font-semibold">
-              {categories.map((category) => <Link key={category} to={`/shop?category=${category}`} className="underline decoration-current/20 underline-offset-4 hover:decoration-current">{category}</Link>)}
+            <div className="flex flex-wrap gap-x-5 gap-y-1 text-sm font-semibold">
+              {categories.map((category) => <Link key={category} to={`/shop?category=${category}`} className="inline-flex items-center min-h-[40px] underline decoration-current/20 underline-offset-4 hover:decoration-current">{category}</Link>)}
             </div>
           </div>
           <div className="px-4 sm:px-6 lg:px-8 py-8 lg:py-10">
@@ -97,7 +97,7 @@ export default function Home() {
           </Link>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-16 lg:auto-rows-[1fr]">
+        <div className="grid grid-cols-2 lg:grid-cols-3 gap-x-3 gap-y-10 sm:gap-x-8 sm:gap-y-16 lg:auto-rows-[1fr]">
           {featured.map((product, idx) => (
             <ProductCard key={product.id} product={product} featured={idx % 3 === 0} />
           ))}

@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { SITE_CONFIG } from '../data/siteConfig.js';
-import { calculateOrderTotals } from '../lib/pricing.js';
+import { calculateOrderTotals, hasLocationRates, shippingFeeFor } from '../lib/pricing.js';
 import { useCatalog } from './CatalogContext.jsx';
 
 const CartContext = createContext(null);
@@ -104,13 +104,24 @@ export function CartProvider({ children }) {
   const shippingFee = Number.isFinite(pricingSettings?.shippingFee) ? pricingSettings.shippingFee : SITE_CONFIG.shippingFee;
   const freeShippingThreshold = pricingSettings?.freeShippingThreshold ?? SITE_CONFIG.freeShippingThreshold;
 
+  // With per-country/state rates the cart can't know the shipping until the
+  // address is entered, so it leaves it out and says "calculated at checkout".
+  const shippingAtCheckout = hasLocationRates(pricingSettings);
   const cartTotals = useMemo(() => calculateOrderTotals({
     items: cart,
     taxRatePercent,
-    shippingFee,
+    shippingFee: shippingAtCheckout ? 0 : shippingFee,
     freeShippingThreshold,
     discountAmount: coupon?.discountAmount || 0,
-  }), [cart, taxRatePercent, shippingFee, freeShippingThreshold, coupon]);
+  }), [cart, taxRatePercent, shippingFee, shippingAtCheckout, freeShippingThreshold, coupon]);
+  // The exact totals for a delivery address — the same math the server charges.
+  const totalsFor = (address) => calculateOrderTotals({
+    items: cart,
+    taxRatePercent,
+    shippingFee: shippingFeeFor({ shippingFee, shippingRates: pricingSettings?.shippingRates }, address || {}),
+    freeShippingThreshold,
+    discountAmount: coupon?.discountAmount || 0,
+  });
   const cartCount = useMemo(() => cart.reduce((sum, item) => sum + item.qty, 0), [cart]);
 
   // Coupon amount is only ever taken from the server's own validation — the
@@ -174,6 +185,8 @@ export function CartProvider({ children }) {
         startCheckout,
         finalizeOrder,
         cartTotals,
+        totalsFor,
+        shippingAtCheckout,
         cartCount,
         freeShippingThreshold,
         coupon,

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, Link, Navigate } from 'react-router-dom';
 import { ChevronRight, Heart, HelpCircle, Ruler, ShieldCheck, Star, X, ZoomIn } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext.jsx';
@@ -8,6 +8,8 @@ import { SITE_CONFIG, formatCurrency } from '../data/siteConfig.js';
 import ProductCard from '../components/ProductCard.jsx';
 import Seo from '../components/Seo.jsx';
 import SizeGuideModal from '../components/SizeGuideModal.jsx';
+import ProductStory from '../components/ProductStory.jsx';
+import { focusPosition } from '../lib/imagePrep.js';
 import TrustBar from '../components/TrustBar.jsx';
 import { breadcrumbJsonLd, productJsonLd } from '../lib/jsonld.js';
 import { useCatalog } from '../context/CatalogContext.jsx';
@@ -34,6 +36,17 @@ export default function ProductDetail() {
   const product = products.find((item) => item.slug === slug) || getProductBySlug(slug);
   const [size, setSize] = useState(product?.sizes?.[0]);
   const [added, setAdded] = useState(false);
+  // Phones: once the main Add to Bag button scrolls away, a bar at the bottom
+  // of the screen keeps it in reach.
+  const buyRef = useRef(null);
+  const [buyVisible, setBuyVisible] = useState(true);
+  useEffect(() => {
+    const node = buyRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return undefined;
+    const observer = new IntersectionObserver(([entry]) => setBuyVisible(entry.isIntersecting || entry.boundingClientRect.top > 0));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [product?.id]);
   const [reviews, setReviews] = useState([]);
   const [reviewForm, setReviewForm] = useState({ name: '', rating: 5, comment: '' });
   const [reviewStatus, setReviewStatus] = useState('idle');
@@ -182,7 +195,7 @@ export default function ProductDetail() {
                     className="group relative block w-full aspect-[3/4] overflow-hidden bg-gray-100 mb-4"
                     aria-label={`Zoom in on ${product.name}, view ${activeImage + 1}`}
                   >
-                    <img src={gallery[activeImage]} alt={`${product.name}, view ${activeImage + 1}`} className="w-full h-full object-cover" />
+                    <img src={gallery[activeImage]} alt={`${product.name}, view ${activeImage + 1}`} className="w-full h-full object-cover" style={gallery[activeImage] === product.image ? { objectPosition: focusPosition(product.imageFocus) } : undefined} />
                     <span className="absolute bottom-4 right-4 p-2 rounded-full bg-white/90 backdrop-blur-md shadow-sm opacity-0 group-hover:opacity-100 transition-opacity">
                       <ZoomIn size={16} className="text-gray-700" />
                     </span>
@@ -199,7 +212,7 @@ export default function ProductDetail() {
                           aria-label={`View image ${i + 1}`}
                           aria-pressed={i === activeImage}
                         >
-                          <img src={src} alt="" className="w-full h-full object-cover" />
+                          <img src={src} alt="" loading="lazy" className="w-full h-full object-cover" style={src === product.image ? { objectPosition: focusPosition(product.imageFocus) } : undefined} />
                         </button>
                       ))}
                     </div>
@@ -233,12 +246,13 @@ export default function ProductDetail() {
               <p className="text-sm font-semibold mb-8" style={{ color: theme.accentColor }}>Only {lowStockCount} left{hasSizeStock ? ` in size ${size}` : ' in stock'}</p>
             )}
 
-            <p className="opacity-70 mb-10 leading-relaxed max-w-lg">{product.description}</p>
+            <p className={`opacity-70 leading-relaxed max-w-lg ${product.story ? 'mb-3' : 'mb-10'}`}>{product.description}</p>
+            {product.story && <a href="#story" className="inline-block mb-10 text-sm font-semibold underline underline-offset-4" style={{ color: theme.accentColor }}>Read the story behind this piece</a>}
 
             <div className="mb-10">
               <div className="flex items-center justify-between mb-3">
                 <label className="block text-xs font-bold uppercase tracking-widest opacity-60">Size</label>
-                <button type="button" onClick={() => setIsSizeGuideOpen(true)} className="flex items-center gap-1.5 text-xs font-semibold underline underline-offset-4 opacity-70 hover:opacity-100">
+                <button type="button" onClick={() => setIsSizeGuideOpen(true)} className="flex items-center gap-1.5 py-2 -my-2 text-xs font-semibold underline underline-offset-4 opacity-70 hover:opacity-100">
                   <Ruler size={13} /> Size Guide
                 </button>
               </div>
@@ -252,7 +266,7 @@ export default function ProductDetail() {
                       aria-checked={size === s}
                       disabled={!sizeAvailable}
                       onClick={() => setSize(s)}
-                      className={`w-12 h-12 border text-sm font-medium transition-colors relative ${
+                      className={`min-w-12 h-12 px-3 whitespace-nowrap border text-sm font-medium transition-colors relative ${
                         !sizeAvailable ? 'opacity-30 line-through cursor-not-allowed' : size === s ? 'text-white border-transparent' : 'border-current opacity-60 hover:opacity-100'
                       }`}
                       style={sizeAvailable && size === s ? { backgroundColor: theme.accentColor } : undefined}
@@ -264,7 +278,7 @@ export default function ProductDetail() {
               </div>
             </div>
 
-            <div className="flex gap-3">
+            <div ref={buyRef} className="flex gap-3">
               <button
                 onClick={() => {
                   addToCart(product, size);
@@ -295,6 +309,22 @@ export default function ProductDetail() {
           </div>
         </div>
 
+        {!buyVisible && (
+          <div className="md:hidden fixed inset-x-0 bottom-0 z-30 border-t border-current/10 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-[0_-8px_24px_rgba(0,0,0,0.08)]" style={{ backgroundColor: theme.bgColor || '#fff' }}>
+            <div className="flex items-center gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium">{product.name}</p>
+                <p className="text-sm font-semibold">{formatCurrency(product.price)}{size ? <span className="font-normal opacity-60"> · Size {size}</span> : null}</p>
+              </div>
+              <button type="button" onClick={() => { addToCart(product, size); setAdded(true); }} disabled={!available} className="shrink-0 px-6 h-12 text-white text-sm font-bold tracking-widest uppercase disabled:opacity-40" style={{ backgroundColor: theme.accentColor }}>
+                {available ? 'Add to Bag' : 'Sold out'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <ProductStory product={product} />
+
         <section className="mt-32 max-w-3xl">
           <h2 className={`text-3xl font-bold mb-10 tracking-tight ${theme.fontHeading}`}>Reviews</h2>
 
@@ -311,7 +341,7 @@ export default function ProductDetail() {
                     aria-checked={reviewForm.rating === value}
                     aria-label={`${value} star${value === 1 ? '' : 's'}`}
                     onClick={() => setReviewForm({ ...reviewForm, rating: value })}
-                    className="p-1 text-yellow-500"
+                    className="p-2 text-yellow-500"
                   >
                     <Star size={22} fill={value <= reviewForm.rating ? 'currentColor' : 'none'} />
                   </button>
@@ -413,7 +443,7 @@ export default function ProductDetail() {
         {related.length > 0 && (
           <section className="mt-32">
             <h2 className={`text-3xl font-bold mb-10 tracking-tight ${theme.fontHeading}`}>You May Also Like</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-16">
+            <div className="grid grid-cols-2 lg:grid-cols-3 gap-x-3 gap-y-10 sm:gap-x-8 sm:gap-y-16">
               {related.map((p) => (
                 <ProductCard key={p.id} product={p} />
               ))}
@@ -424,7 +454,7 @@ export default function ProductDetail() {
         {recentlyViewed.length > 0 && (
           <section className="mt-32">
             <h2 className={`text-3xl font-bold mb-10 tracking-tight ${theme.fontHeading}`}>Recently Viewed</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-16">
+            <div className="grid grid-cols-2 lg:grid-cols-3 gap-x-3 gap-y-10 sm:gap-x-8 sm:gap-y-16">
               {recentlyViewed.map((p) => (
                 <ProductCard key={p.id} product={p} />
               ))}

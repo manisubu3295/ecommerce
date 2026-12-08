@@ -94,7 +94,7 @@ export default function Account() {
               {orders.map((order) => (
                 <div key={order.id} className="border border-current/10 p-5">
                   <div className="flex flex-wrap justify-between gap-4 mb-6"><div><p className="font-mono text-xs">{order.id}</p><p className="text-xs opacity-50 mt-1">{new Date(order.createdAt).toLocaleDateString()}</p></div><p className="font-bold">{formatCurrency(order.total)}</p></div>
-                  <OrderStatusTimeline status={order.status} history={order.statusHistory} />
+                  <OrderStatusTimeline status={order.status} history={order.statusHistory} cancelNote={order.cancelNote} refundStatus={order.refundStatus} />
                   {order.invoiceNumber && <a href={`/api/customer/orders/${encodeURIComponent(order.id)}/invoice`} target="_blank" rel="noopener" className="inline-block mt-5 text-sm font-semibold underline underline-offset-4">Download invoice {order.invoiceNumber}</a>}
                 </div>
               ))}

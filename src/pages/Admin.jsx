@@ -3,10 +3,13 @@ import { Activity, Bell, Check, Download, ExternalLink, FileText, HelpCircle, Im
 import { Link } from 'react-router-dom';
 import { getCatalog } from '../data/products.js';
 import { SITE_CONFIG, formatCurrency } from '../data/siteConfig.js';
+import BrandLogo from '../components/BrandLogo.jsx';
+import { MAX_EDGE, focusPosition, photoAdvice, prepareImage } from '../lib/imagePrep.js';
 import Seo from '../components/Seo.jsx';
 import { useAdminAuth } from '../context/AdminAuthContext.jsx';
-import { INDIAN_STATES, missingBusinessDetails } from '../lib/address.js';
+import { COUNTRIES, INDIAN_STATES, missingBusinessDetails } from '../lib/address.js';
 import { normalizeWhatsAppNumber, whatsAppLink } from '../lib/whatsapp.js';
+import { CEREMONY_DAYS, formatLaunchDate, isStoreOpen, launchMoment, launchSettings } from '../lib/launch.js';
 import { policySettings } from '../lib/policies.js';
 
 // Orders carry customer PII (name, email, phone, address) and are never
@@ -418,7 +421,7 @@ export default function Admin() {
   if (loading) return <div className="admin-app min-h-screen flex items-center justify-center"><p className="text-sm text-[color:var(--adm-muted)]">Checking your admin session…</p></div>;
   if (!admin) return <AdminLogin theme={theme} login={login} error={authError} setError={setAuthError} />;
   // Signed in with a temporary password: nothing else until a new one is set.
-  if (admin.mustChangePassword) return <div className="admin-app min-h-screen"><header className="text-white bg-[color:var(--adm-peacock)]"><div className="h-14 md:h-16 px-4 md:px-7 flex items-center justify-between font-tradition text-[21px] md:text-2xl">{SITE_CONFIG.name}<button type="button" onClick={logout} className="font-admin text-sm text-white/85 underline underline-offset-4">Sign out</button></div><TempleBorder /></header><main className="max-w-2xl mx-auto px-4 py-12"><MyAccount admin={admin} theme={theme} forced onChanged={markPasswordChanged} /></main></div>;
+  if (admin.mustChangePassword) return <div className="admin-app min-h-screen"><header className="text-white bg-[color:var(--adm-peacock)]"><div className="h-14 md:h-16 px-4 md:px-7 flex items-center justify-between"><BrandLogo size="sm" accent="#E3B75A" /><button type="button" onClick={logout} className="font-admin text-sm text-white/85 underline underline-offset-4">Sign out</button></div><TempleBorder /></header><main className="max-w-2xl mx-auto px-4 py-12"><MyAccount admin={admin} theme={theme} forced onChanged={markPasswordChanged} /></main></div>;
 
   const navLink = ({ id, label, icon: Icon }) => {
     const active = tab === id;
@@ -435,7 +438,7 @@ export default function Admin() {
       <Seo path="/admin" title="Admin Workspace" noindex />
       <header className="sticky top-0 z-30 text-white bg-[color:var(--adm-peacock)]">
         <div className="h-14 md:h-16 px-4 md:px-7 flex items-center gap-4">
-          <p className="md:w-[212px] shrink-0 font-tradition text-[21px] md:text-2xl leading-none">{SITE_CONFIG.name}</p>
+          <p className="md:w-[212px] shrink-0 leading-none"><BrandLogo size="sm" accent="#E3B75A" /></p>
           <div className="hidden md:block flex-1 max-w-[520px]"><AdminSearch products={products} onOpen={openSearchResult} /></div>
           <div className="flex-1" />
           <button type="button" onClick={() => setMobileSearchOpen((open) => !open)} aria-expanded={mobileSearchOpen} className="md:hidden w-11 h-11 inline-flex items-center justify-center text-white/85 hover:text-white hover:bg-white/10" aria-label="Search orders, products and customers"><Search size={19} /></button>
@@ -467,6 +470,7 @@ export default function Admin() {
             {apiError && <div className="mb-6 flex items-center justify-between gap-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800" role="alert"><span>{apiError}</span><button type="button" onClick={() => setApiError('')} className="font-semibold">Dismiss</button></div>}
             {tab === 'overview' && <Today summary={summary} orderCache={orderCache} setupMissing={admin.role === 'owner' ? [...missingBusinessDetails(settings.business), ...(policySettings(settings).grievanceName ? [] : ['grievance officer'])] : []} products={products} messages={messages} questions={questions} openTab={openTab} openOrders={openOrders} updateOrder={updateOrder} />}
             {tab === 'orders' && <Orders orderCache={orderCache} cacheOrders={cacheOrders} statusCounts={summary?.counts.byStatus || {}} updateOrder={updateOrder} replaceOrder={replaceOrder} filter={orderFilter} setFilter={setOrderFilter} selectedId={selectedOrderId} setSelectedId={setSelectedOrderId} />}
+            {tab === 'returns' && <RefundsDue orderCache={orderCache} cacheOrders={cacheOrders} openOrders={openOrders} />}
             {tab === 'returns' && <ReturnsAndRefunds orderCache={orderCache} cacheOrders={cacheOrders} updateRequest={updateRequest} openOrders={openOrders} theme={theme} />}
             {tab === 'catalog' && <Catalog products={products} categories={categories} saveCategories={saveCategories} inventory={inventory} updateInventory={updateInventory} editingProduct={editingProduct} setEditingProduct={setEditingProduct} saveProduct={saveProduct} deleteProduct={deleteProduct} theme={theme} />}
             {tab === 'reviews' && <Reviews reviews={reviews} products={products} deleteReview={deleteReview} theme={theme} />}
@@ -663,6 +667,7 @@ function Today({ summary, orderCache, setupMissing = [], products, messages, que
   const pendingRequests = summary?.counts.pendingRequests || 0;
   const waiting = [
     ['Return and refund requests', pendingRequests, 'returns'],
+    ['Refunds due on cancelled orders', summary?.counts.refundsDue || 0, 'returns'],
     ['Unread messages', messages.filter((message) => message.status === 'new').length, 'messages'],
     ['Unanswered questions', questions.filter((question) => question.status === 'pending').length, 'questions'],
   ];
@@ -683,7 +688,9 @@ function Today({ summary, orderCache, setupMissing = [], products, messages, que
       else if (index >= -14 && index < 0) previous += Number(order.total || 0);
     }
     const total = days.reduce((sum, day) => sum + day.total, 0);
-    return { days, total, count, previous, max: Math.max(1, ...days.map((day) => day.total)) };
+    const since = today.getTime() - 13 * DAY_MS;
+    const refunded = (summary?.recentRefunds || []).filter((refund) => new Date(refund.at).getTime() >= since).reduce((sum, refund) => sum + Number(refund.amount || 0), 0);
+    return { days, total, count, previous, refunded, max: Math.max(1, ...days.map((day) => day.total)) };
   }, [summary]);
   const change = sales.total - sales.previous;
 
@@ -744,11 +751,12 @@ function Today({ summary, orderCache, setupMissing = [], products, messages, que
 
     <div className="adm-card p-5 md:p-6 grid grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)] gap-6 md:gap-8 items-end">
       <div className="space-y-3">
-        <h2 className="text-[17px] font-semibold">Sales, last 14 days</h2>
+        <h2 className="text-[17px] font-semibold">Net sales, last 14 days</h2>
         <div>
           <p className="text-[32px] font-semibold tracking-tight leading-none">{formatCurrency(sales.total)}</p>
           <p className="text-sm text-[color:var(--adm-muted)] mt-1.5">{sales.count ? `from ${sales.count} order${sales.count === 1 ? '' : 's'}, ${formatCurrency(sales.total / sales.count)} on average` : 'No paid orders yet'}</p>
         </div>
+        {(sales.refunded > 0 || summary?.counts.cancelledLast14Days > 0 || summary?.counts.refundsDue > 0) && <p className="text-sm text-[color:var(--adm-muted)]">{formatCurrency(sales.refunded)} refunded · {summary?.counts.cancelledLast14Days || 0} cancelled{summary?.counts.refundsDue ? <> · <button type="button" onClick={() => openTab('returns')} className="font-semibold text-[color:var(--adm-arakku)] hover:underline underline-offset-4">{formatCurrency(summary.refundsDueAmount)} still to refund</button></> : null}</p>}
         {(sales.total > 0 || sales.previous > 0) && <p className={`text-sm font-semibold ${change >= 0 ? 'text-[#0F6B45]' : 'text-[color:var(--adm-arakku)]'}`}>{change >= 0 ? 'Up' : 'Down'} {formatCurrency(Math.abs(change))} compared with the previous 14 days</p>}
       </div>
       <div className="h-36 flex items-end gap-1.5 md:gap-2.5" role="img" aria-label={`Daily sales for the last 14 days, ${formatCurrency(sales.total)} in total`}>
@@ -825,7 +833,7 @@ function Orders({ orderCache, cacheOrders, statusCounts, updateOrder, replaceOrd
   };
   const applyBulkStatus = () => {
     const label = STATUS_LABEL[bulkStatus] || bulkStatus;
-    if (!window.confirm(`Change ${selected.length} order${selected.length === 1 ? '' : 's'} to “${label}”?${bulkStatus === 'cancelled' ? ' Customers are not refunded automatically.' : ''}`)) return;
+    if (!window.confirm(`Change ${selected.length} order${selected.length === 1 ? '' : 's'} to “${label}”?${bulkStatus === 'cancelled' ? ' Customers and you are emailed. Paid orders appear under Returns & refunds → Refunds due until you record each refund.' : ''}`)) return;
     for (const id of selected) updateOrder(id, { status: bulkStatus });
     setSelected([]);
   };
@@ -902,10 +910,13 @@ function OrderPanel({ order, updateOrder, replaceOrder, onClose }) {
   useEffect(() => { setItemDrafts({}); }, [order.items]);
   const itemKey = (item) => `${item.id}-${item.size ?? ''}`;
   const changedItems = (order.items || []).filter((item) => itemDrafts[itemKey(item)] && itemDrafts[itemKey(item)] !== (item.fulfillmentStatus || 'pending'));
+  const [cancelling, setCancelling] = useState(false);
   const saveStatus = () => {
-    if (nextStatus === 'cancelled' && !window.confirm(`Cancel order ${order.id}? The customer is not refunded automatically.`)) return;
+    if (nextStatus === 'cancelled' && ['processing', 'pending_payment'].includes(status)) { setCancelling(true); return; }
+    if (nextStatus === 'cancelled' && !window.confirm(`Cancel order ${order.id}? The customer and you will be emailed. Record any refund in this order.`)) return;
     updateOrder(order.id, { status: nextStatus });
   };
+  const refundDue = status === 'cancelled' && (Boolean(order.paymentId) || order.paymentMethod === 'demo') && !order.refundWaived && Number(order.total) - Number(order.refundedTotal || 0) > 0.004;
   const invoiceIssued = Boolean(order.invoice?.seller);
   const isPaid = Boolean(order.paymentId) || (order.paymentMethod === 'demo' && status !== 'cancelled');
   const [issuing, setIssuing] = useState(false);
@@ -958,7 +969,11 @@ function OrderPanel({ order, updateOrder, replaceOrder, onClose }) {
         {field('trackingUrl', 'Tracking link', 'https://', 'url')}
       </div>}
 
-      {cancelReason && <p className="text-sm text-[color:var(--adm-muted)]">{cancelReason}</p>}
+      {cancelReason && <p className="text-sm text-[color:var(--adm-muted)]">{order.cancelNote ? `Cancelled: ${order.cancelNote}` : cancelReason}{order.cancelledBy ? ` (by ${order.cancelledBy})` : ''}</p>}
+      {refundDue && <p className="text-sm rounded-md bg-[#FBF3E6] text-[#5E4214] px-3 py-2"><strong>Refund due: {formatCurrency(Number(order.total) - Number(order.refundedTotal || 0))}.</strong> The customer has been told it’s on its way. Send it, then record it under Refunds below.</p>}
+      {order.refundWaived && status === 'cancelled' && <p className="text-sm text-[color:var(--adm-muted)]">Marked as no refund due.</p>}
+      {['processing', 'pending_payment'].includes(status) && !cancelling && <button type="button" onClick={() => setCancelling(true)} className="text-sm font-semibold text-[color:var(--adm-arakku)] hover:underline underline-offset-4">Cancel this order…</button>}
+      {cancelling && <CancelOrderForm order={order} onDone={(updated) => { setCancelling(false); setNextStatus(updated?.status || status); if (updated) replaceOrder(updated); }} />}
 
       <div className="flex flex-wrap gap-2.5 pt-1">
         {status === 'processing' && <button type="button" onClick={() => updateOrder(order.id, { ...tracking, status: 'shipped' })} className="flex-1 h-11 px-4 text-[15px] font-semibold text-white bg-[color:var(--adm-peacock)] hover:bg-[color:var(--adm-peacock-deep)]">Mark as shipped</button>}
@@ -976,9 +991,63 @@ function OrderPanel({ order, updateOrder, replaceOrder, onClose }) {
         {invoiceError && <p className="w-full text-sm text-red-700" role="alert">{invoiceError}</p>}
       </div>
 
-      {isPaid && <RefundsSection order={order} replaceOrder={replaceOrder} />}
+      {(isPaid || refundDue) && <RefundsSection order={order} replaceOrder={replaceOrder} />}
     </div>
   </aside>;
+}
+
+// Cancel + refund in one step. Paid orders choose what happens to the money:
+// refund now through Razorpay, record a refund already sent another way, refund
+// later (it's listed under Refunds due), or no refund due. Customer and owner
+// are emailed either way.
+function CancelOrderForm({ order, onDone }) {
+  const paid = Boolean(order.paymentId) || order.paymentMethod === 'demo';
+  const remaining = Math.round((Number(order.total) - Number(order.refundedTotal || 0)) * 100) / 100;
+  const [form, setForm] = useState({ reason: '', mode: !paid ? 'none' : order.paymentId ? 'razorpay' : 'manual', amount: String(remaining), method: 'upi', reference: '' });
+  const [state, setState] = useState({ saving: false, error: '' });
+  const set = (key, value) => setForm({ ...form, [key]: value });
+  const input = 'mt-1.5 w-full h-10 px-3 border border-[#C9CFCB] outline-none';
+
+  const submit = async (event) => {
+    event.preventDefault();
+    const amount = Number(form.amount);
+    const moneyText = !paid ? '' : form.mode === 'razorpay' ? ` ${formatCurrency(amount)} will be refunded through Razorpay now. This can’t be undone.` : form.mode === 'manual' ? ` A refund of ${formatCurrency(amount)} by ${REFUND_METHOD_LABEL[form.method]} will be recorded.` : form.mode === 'later' ? ' The refund will be listed as due.' : ' No refund will be made.';
+    if (!window.confirm(`Cancel order ${order.id}?${moneyText} The customer and you will be emailed.`)) return;
+    setState({ saving: true, error: '' });
+    const refund = paid ? { mode: form.mode, ...(form.mode === 'razorpay' || form.mode === 'manual' ? { amount } : {}), ...(form.mode === 'manual' ? { method: form.method, reference: form.reference } : {}) } : { mode: 'none' };
+    const response = await fetch(`/api/admin/orders/${encodeURIComponent(order.id)}/cancel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ reason: form.reason, refund }) }).catch(() => null);
+    const body = response ? await response.json().catch(() => ({})) : {};
+    if (!response?.ok) { setState({ saving: false, error: body.error || 'The order could not be cancelled. Nothing was changed.' }); return; }
+    onDone(body);
+  };
+
+  const option = (value, title, text, disabled = false) => <label className={`flex items-start gap-3 p-3 border rounded-lg text-sm ${disabled ? 'opacity-50' : 'cursor-pointer'} ${form.mode === value ? 'border-[color:var(--adm-peacock)] bg-[#EEF5F4]' : 'border-[color:var(--adm-line)]'}`}>
+    <input type="radio" name={`cancel-mode-${order.id}`} className="mt-1" checked={form.mode === value} disabled={disabled} onChange={() => set('mode', value)} />
+    <span><span className="font-semibold">{title}</span><br /><span className="text-[color:var(--adm-muted)]">{text}</span></span>
+  </label>;
+
+  return <form onSubmit={submit} className="rounded-lg border border-[color:var(--adm-arakku)]/40 bg-[#FBF5F6] p-4 space-y-4">
+    <p className="font-semibold">Cancel order {order.id}</p>
+    <label className="block text-sm font-medium">Reason <span className="font-normal text-[color:var(--adm-muted)]">(shown to the customer and on the credit note)</span><input value={form.reason} maxLength={300} placeholder="e.g. Out of stock in this size" onChange={(event) => set('reason', event.target.value)} className={input} autoFocus /></label>
+    {paid ? <div className="space-y-2">
+      <p className="text-sm font-medium">Refund of {formatCurrency(remaining)} paid</p>
+      {option('razorpay', 'Refund now through Razorpay', 'Sent straight back to the customer’s card or UPI. Reaches them in 5–7 working days.', !order.paymentId)}
+      {option('manual', 'I’ve refunded it another way', 'Record a refund already sent by UPI, bank transfer or cash.')}
+      {option('later', 'Refund later', 'Cancel now; the order stays under Refunds due until you record the refund.')}
+      {option('none', 'No refund due', 'Only if the customer isn’t owed anything back.')}
+      {(form.mode === 'razorpay' || form.mode === 'manual') && <div className="grid grid-cols-2 gap-3">
+        <label className="block text-sm font-medium">Amount (max {formatCurrency(remaining)})<input type="number" required min="0.01" max={remaining} step="0.01" value={form.amount} onChange={(event) => set('amount', event.target.value)} className={input} /></label>
+        {form.mode === 'manual' && <label className="block text-sm font-medium">Refunded by<select value={form.method} onChange={(event) => set('method', event.target.value)} className="mt-1.5 w-full h-10 px-2 border border-[#C9CFCB]"><option value="upi">UPI</option><option value="bank">Bank transfer</option><option value="cash">Cash</option><option value="other">Other</option></select></label>}
+      </div>}
+      {form.mode === 'manual' && <label className="block text-sm font-medium">Reference <span className="font-normal text-[color:var(--adm-muted)]">(UPI or bank UTR number)</span><input value={form.reference} maxLength={80} onChange={(event) => set('reference', event.target.value)} className={input} /></label>}
+    </div> : <p className="text-sm text-[color:var(--adm-muted)]">This order wasn’t paid, so there’s nothing to refund.</p>}
+    <p className="text-xs text-[color:var(--adm-muted)]">Items go back in stock. The customer gets a cancellation email{paid ? ' with the refund details' : ''}, and you get a copy.</p>
+    {state.error && <p className="text-sm text-red-700" role="alert">{state.error}</p>}
+    <div className="flex flex-wrap gap-2.5">
+      <button type="submit" disabled={state.saving} className="h-10 px-4 text-sm font-semibold text-white bg-[color:var(--adm-arakku)] disabled:opacity-50">{state.saving ? 'Cancelling…' : form.mode === 'razorpay' && paid ? 'Cancel and refund' : 'Cancel order'}</button>
+      <button type="button" onClick={() => onDone(null)} className="h-10 px-3 text-sm font-medium text-[color:var(--adm-muted)]">Keep the order</button>
+    </div>
+  </form>;
 }
 
 const REFUND_METHOD_LABEL = { razorpay: 'Razorpay', upi: 'UPI', bank: 'Bank transfer', cash: 'Cash', other: 'Other' };
@@ -1038,6 +1107,27 @@ const REQUEST_NEXT_STEP = {
   'return:approved': 'Once the parcel is back, open the order and record the refund (tick “put items back in stock”).',
   'refund:approved': 'Couldn’t be refunded automatically. Send the money by UPI or bank transfer, then record it in the order.',
 };
+
+function RefundsDue({ orderCache, cacheOrders, openOrders }) {
+  const [ids, setIds] = useState(null);
+  useEffect(() => {
+    fetch('/api/admin/orders?has=refund_due&limit=200', { credentials: 'include' })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body) => { if (body) { cacheOrders(body.orders); setIds(body.orders.map((o) => o.id)); } else setIds([]); })
+      .catch(() => setIds([]));
+  }, [cacheOrders]);
+  // Re-read from the cache so an order refunded meanwhile drops off the list.
+  const orders = (ids || []).map((id) => orderCache[id]).filter((order) => order && order.status === 'cancelled' && !order.refundWaived && Number(order.total) - Number(order.refundedTotal || 0) > 0.004);
+  if (!orders.length) return null;
+  return <section className="adm-card p-6 md:p-8 mb-6 border-[#E8D3AE]">
+    <h2 className="text-lg font-semibold mb-1">Refunds due</h2>
+    <p className="text-[color:var(--adm-muted)] mb-4">Cancelled after payment and not refunded yet. These customers were told their refund is on its way.</p>
+    <ul className="divide-y divide-[color:var(--adm-line)]">{orders.map((order) => <li key={order.id} className="py-3 flex flex-wrap items-center gap-3 justify-between">
+      <span className="text-[15px]"><strong>{formatCurrency(Number(order.total) - Number(order.refundedTotal || 0))}</strong> to {order.customer?.name || 'customer'} <span className="text-[color:var(--adm-muted)]">· {order.id}{order.cancelledAt ? `, cancelled ${new Date(order.cancelledAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : ''}</span></span>
+      <button type="button" onClick={() => openOrders('cancelled', order.id)} className="h-9 px-3.5 text-sm font-semibold border border-[#C9CFCB] bg-white hover:border-[color:var(--adm-peacock)]">Open and refund</button>
+    </li>)}</ul>
+  </section>;
+}
 
 function ReturnsAndRefunds({ orderCache, cacheOrders, updateRequest, openOrders, theme }) {
   // Only orders that have a request, fetched from the server (up to 200, newest first).
@@ -1152,6 +1242,89 @@ function Team({ staff, inviteStaff, removeStaff, currentEmail, theme }) {
   </section>;
 }
 
+// People who tapped "Notify me" on the Grand Opening page: counts, the CSV
+// (with wa.me links for the WhatsApp numbers), and the one-click opening email.
+function LaunchList({ storeOpen }) {
+  const [counts, setCounts] = useState(null);
+  const [state, setState] = useState({ sending: false, message: '', error: '' });
+  const load = useCallback(() => {
+    fetch('/api/admin/launch/subscribers', { credentials: 'include' }).then((response) => (response.ok ? response.json() : null)).then(setCounts).catch(() => setCounts(null));
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  const send = async () => {
+    if (!window.confirm(`Email “We’re open” to ${counts?.waiting || 0} people on the launch list? Each person is only emailed once.`)) return;
+    setState({ sending: true, message: '', error: '' });
+    const response = await fetch('/api/admin/launch/notify', { method: 'POST', credentials: 'include' }).catch(() => null);
+    const body = response ? await response.json().catch(() => ({})) : {};
+    setState(response?.ok ? { sending: false, message: `Sent to ${body.sent} ${body.sent === 1 ? 'person' : 'people'}${body.failed ? `; ${body.failed} failed — try again later` : ''}.`, error: '' } : { sending: false, message: '', error: body.error || 'The emails could not be sent.' });
+    load();
+  };
+  const total = counts ? counts.emails + counts.phones : 0;
+  return <div className="rounded-lg border border-[color:var(--adm-line)] p-4 space-y-3">
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <p className="font-semibold text-sm">Launch list</p>
+      <p className="text-sm text-[color:var(--adm-muted)]">{counts ? `${total} ${total === 1 ? 'person' : 'people'} waiting · ${counts.emails} by email, ${counts.phones} by WhatsApp` : 'Loading…'}</p>
+    </div>
+    <p className="text-sm text-[color:var(--adm-muted)]">From “Notify me” on the Grand Opening page. On opening day, email everyone in one click, and message the WhatsApp numbers from the download (each has a wa.me link).</p>
+    <div className="flex flex-wrap gap-2.5">
+      <a href="/api/admin/launch/subscribers.csv" className="h-9 px-3.5 inline-flex items-center text-sm font-semibold border border-[#C9CFCB] bg-white hover:border-[color:var(--adm-peacock)]">Download list (CSV)</a>
+      <button type="button" onClick={send} disabled={!storeOpen || !counts?.waiting || state.sending} className="h-9 px-3.5 text-sm font-semibold text-white bg-[color:var(--adm-peacock)] disabled:opacity-40">{state.sending ? 'Sending…' : `Email “We’re open” (${counts?.waiting || 0})`}</button>
+    </div>
+    {!storeOpen && <p className="text-xs text-[color:var(--adm-muted)]">The opening email unlocks once the store is open.</p>}
+    {state.message && <p className="text-sm text-[#0F6B45]" role="status">{state.message}</p>}
+    {state.error && <p className="text-sm text-[color:var(--adm-arakku)]" role="alert">{state.error}</p>}
+  </div>;
+}
+
+// Shipping by country, and by state within a country. Blank = use the next
+// rate up (state → country → default fee), shown as the placeholder.
+const SHIP_COUNTRY_CODES = SITE_CONFIG.shipsTo.map((region) => region.code).filter((code) => COUNTRIES[code]);
+
+function ShippingRates({ pricing, setRates, error, labelClass }) {
+  const rates = pricing.shippingRates || {};
+  const defaultFee = Number(pricing.shippingFee) || 0;
+  const [bulk, setBulk] = useState({});
+  const toValue = (raw) => (raw === '' ? null : Number(raw));
+  const setZone = (code, zone) => setRates({ ...rates, [code]: zone });
+  const money = (value) => `₹${Number(value).toLocaleString('en-IN')}`;
+  const fieldClass = 'w-full px-3 py-2 bg-transparent border border-[color:var(--adm-line)] outline-none focus:border-current tabular-nums';
+
+  return <div className="mt-8 space-y-4">
+    <div>
+      <h3 className="font-semibold">Shipping by location</h3>
+      <p className="text-sm text-[color:var(--adm-muted)] mt-1">Charged at checkout as soon as the shopper picks their country and state, on top of the product prices. A state’s rate beats its country’s rate, which beats the default fee. Leave a box empty to use the rate above it. Free shipping over the threshold still applies everywhere.</p>
+    </div>
+    {error && <p className="text-sm text-[color:var(--adm-arakku)]" role="alert">{error}</p>}
+    {SHIP_COUNTRY_CODES.map((code) => {
+      const country = COUNTRIES[code];
+      const zone = rates[code] || {};
+      const countryFee = typeof zone.fee === 'number' ? zone.fee : defaultFee;
+      const states = zone.states || {};
+      const setCount = Object.values(states).filter((value) => typeof value === 'number').length;
+      return <div key={code} className="adm-card p-4">
+        <div className="grid grid-cols-1 sm:grid-cols-[1fr_180px] gap-3 items-center">
+          <label htmlFor={`ship-${code}`} className="font-medium">{country.name}</label>
+          <input id={`ship-${code}`} type="number" min="0" step="1" inputMode="decimal" value={zone.fee ?? ''} placeholder={`${money(defaultFee)} (default)`} onChange={(event) => setZone(code, { ...zone, fee: toValue(event.target.value) })} className={fieldClass} />
+        </div>
+        {country.states && <details className="mt-3">
+          <summary className="cursor-pointer text-sm text-[color:var(--adm-peacock)] font-medium">Rates by state{setCount ? ` · ${setCount} set` : ''}</summary>
+          <div className="mt-3 flex flex-wrap items-end gap-2 text-sm">
+            <label className="block"><span className={labelClass}>Set every state to (₹)</span><input type="number" min="0" step="1" value={bulk[code] ?? ''} onChange={(event) => setBulk({ ...bulk, [code]: event.target.value })} className={`${fieldClass} w-36`} /></label>
+            <button type="button" disabled={bulk[code] === undefined || bulk[code] === ''} onClick={() => setZone(code, { ...zone, states: Object.fromEntries(country.states.map((name) => [name, Number(bulk[code])])) })} className="h-[42px] px-4 font-semibold border border-[color:var(--adm-line)] bg-white disabled:opacity-50">Apply</button>
+            <button type="button" disabled={!setCount} onClick={() => setZone(code, { ...zone, states: {} })} className="h-[42px] px-4 font-semibold text-[color:var(--adm-arakku)] disabled:opacity-40">Clear all</button>
+          </div>
+          <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
+            {country.states.map((name) => <label key={name} className="grid grid-cols-[1fr_120px] gap-3 items-center text-sm">
+              <span>{name}</span>
+              <input type="number" min="0" step="1" inputMode="decimal" value={states[name] ?? ''} placeholder={money(countryFee)} onChange={(event) => setZone(code, { ...zone, states: { ...states, [name]: toValue(event.target.value) } })} className={fieldClass} aria-label={`Shipping to ${name}`} />
+            </label>)}
+          </div>
+        </details>}
+      </div>;
+    })}
+  </div>;
+}
+
 function SettingsPanel({ settings, setSettings, saveSettings, saved, errors = {}, theme }) {
   const pricing = settings.pricing || {};
   const updatePricing = (key, value) => setSettings({ ...settings, pricing: { ...pricing, [key]: value } });
@@ -1163,6 +1336,9 @@ function SettingsPanel({ settings, setSettings, saveSettings, saved, errors = {}
   const gstinState = business.gstin?.length >= 2 ? INDIAN_STATES.find((s) => s.code === business.gstin.slice(0, 2)) : null;
   const whatsapp = normalizeWhatsAppNumber(settings.whatsapp);
   const prefix = (business.invoicePrefix || 'SB').toUpperCase().replace(/[^A-Z0-9-]/g, '') || 'SB';
+  const launch = launchSettings(settings.launch);
+  const updateLaunch = (key, value) => setSettings({ ...settings, launch: { ...launch, [key]: value } });
+  const launchOpenNow = isStoreOpen(launch);
 
   const labelClass = 'block text-sm font-medium text-[color:var(--adm-muted)] mb-2';
   const inputClass = (key) => `w-full px-4 py-3 bg-transparent border outline-none focus:border-current ${errors[key] ? 'border-[color:var(--adm-arakku)]' : 'border-[color:var(--adm-line)]'}`;
@@ -1181,6 +1357,48 @@ function SettingsPanel({ settings, setSettings, saveSettings, saved, errors = {}
     <p className="text-[color:var(--adm-muted)] mb-8">Saved to the server and used across the shop, checkout and every new invoice.</p>
     <form onSubmit={saveSettings} className="space-y-10" noValidate>
       <fieldset className="space-y-5">
+        <legend className="font-bold mb-1">Store opening</legend>
+        <p className={`text-sm rounded-md px-3 py-2 -mt-1 ${launchOpenNow ? 'bg-[#E7F2EC] text-[#1E5B3A]' : 'bg-[#FBF3E6] text-[#5E4214]'}`}>
+          {launchOpenNow
+            ? <><strong>Open to the public.</strong> Shoppers can browse and order. First-time visitors see the ribbon cutting until {formatLaunchDate({ ...launch, date: new Date(launchMoment(launch).getTime() + CEREMONY_DAYS * 864e5).toISOString().slice(0, 10) })}.</>
+            : <><strong>Closed to the public.</strong> Visitors see the Grand Opening page with a countdown; only signed-in admins can browse the shop and place test orders.</>}
+        </p>
+        <label className="flex items-start gap-3 text-sm">
+          <input type="checkbox" className="mt-1" checked={launch.open} onChange={(event) => updateLaunch('open', event.target.checked)} />
+          <span><span className="font-semibold">Open the store now</span><br /><span className="text-[color:var(--adm-muted)]">Opens the shop for everyone and starts taking orders as soon as you save.</span></span>
+        </label>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label htmlFor="settings-launch-date" className={labelClass}>Grand opening date</label>
+            <input id="settings-launch-date" type="date" value={launch.date} onChange={(event) => updateLaunch('date', event.target.value)} className={inputClass('launch.date')} {...described('launch.date')} />
+            {fieldError('launch.date')}
+          </div>
+          <div>
+            <label htmlFor="settings-launch-time" className={labelClass}>Time (India time)</label>
+            <input id="settings-launch-time" type="time" value={launch.time} onChange={(event) => updateLaunch('time', event.target.value)} className={inputClass('launch.time')} {...described('launch.time')} />
+            {fieldError('launch.time')}
+          </div>
+        </div>
+        <div>
+          <span className={labelClass}>Opening page style</span>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="Opening page style">
+            {[['traditional', 'Traditional', 'Maroon and gold, thoranam, brass lamps, silk ribbon.'], ['modern', 'Modern', 'Editorial ivory, big serif type, your product photos, satin ribbon.']].map(([value, title, text]) => (
+              <label key={value} className={`flex items-start gap-3 p-3 border rounded-lg cursor-pointer text-sm ${launch.style === value ? 'border-[color:var(--adm-peacock)] bg-[#EEF5F4]' : 'border-[color:var(--adm-line)]'}`}>
+                <input type="radio" name="launch-style" className="mt-1" value={value} checked={launch.style === value} onChange={() => updateLaunch('style', value)} />
+                <span><span className="font-semibold">{title}</span><br /><span className="text-[color:var(--adm-muted)]">{text}</span></span>
+              </label>
+            ))}
+          </div>
+          {hint('After saving, use “See what visitors see” on the shop to preview it.')}
+        </div>
+        <label className="flex items-start gap-3 text-sm">
+          <input type="checkbox" className="mt-1" checked={launch.autoOpen} onChange={(event) => updateLaunch('autoOpen', event.target.checked)} />
+          <span><span className="font-semibold">Open automatically at this date and time</span><br /><span className="text-[color:var(--adm-muted)]">Leave off to open by hand with “Open the store now”.</span></span>
+        </label>
+        <LaunchList storeOpen={launchOpenNow} />
+      </fieldset>
+
+      <fieldset className="pt-8 border-t border-[color:var(--adm-line)] space-y-5">
         <legend className="font-bold mb-4">Shop</legend>
         <div><label htmlFor="settings-announcement" className={labelClass}>Announcement bar</label><input id="settings-announcement" value={settings.announcement || ''} onChange={(event) => setSettings({ ...settings, announcement: event.target.value })} className={inputClass('announcement')} /></div>
         <div><label htmlFor="settings-supportEmail" className={labelClass}>Support email (shown on the Contact page)</label><input id="settings-supportEmail" type="email" value={settings.supportEmail || ''} onChange={(event) => setSettings({ ...settings, supportEmail: event.target.value })} className={inputClass('supportEmail')} {...described('supportEmail')} />{fieldError('supportEmail')}</div>
@@ -1195,10 +1413,11 @@ function SettingsPanel({ settings, setSettings, saveSettings, saved, errors = {}
         <legend className="font-bold mb-4">Pricing</legend>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <label className="block"><span className={labelClass}>GST rate (%)</span><input type="number" min="0" step="0.01" value={pricing.taxRatePercent ?? 0} onChange={(event) => updatePricing('taxRatePercent', Number(event.target.value))} className={inputClass('pricing')} /></label>
-          <label className="block"><span className={labelClass}>Shipping fee (₹)</span><input type="number" min="0" step="0.01" value={pricing.shippingFee ?? 0} onChange={(event) => updatePricing('shippingFee', Number(event.target.value))} className={inputClass('pricing')} /></label>
+          <label className="block"><span className={labelClass}>Default shipping fee (₹)</span><input type="number" min="0" step="0.01" value={pricing.shippingFee ?? 0} onChange={(event) => updatePricing('shippingFee', Number(event.target.value))} className={inputClass('pricing')} /></label>
           <label className="block"><span className={labelClass}>Free shipping over (₹)</span><input type="number" min="0" step="0.01" value={pricing.freeShippingThreshold ?? ''} placeholder="No threshold" onChange={(event) => updatePricing('freeShippingThreshold', event.target.value === '' ? null : Number(event.target.value))} className={inputClass('pricing')} /></label>
         </div>
         {hint('Applies to every checkout immediately. Leave “free shipping over” empty to always charge shipping.')}
+        <ShippingRates pricing={pricing} setRates={(rates) => updatePricing('shippingRates', rates)} error={Object.entries(errors).find(([key]) => key.startsWith('pricing.shippingRates'))?.[1]} labelClass={labelClass} />
       </fieldset>
 
       <fieldset className="pt-8 border-t border-[color:var(--adm-line)] space-y-5">
@@ -1407,7 +1626,7 @@ function ProductEditor({ product, categories, setProduct, saveProduct, theme }) 
     [list[index - 1], list[index]] = [list[index], list[index - 1]];
     return { ...current, [key]: list };
   });
-  return <form onSubmit={(event) => { event.preventDefault(); saveProduct({ ...product, video: (product.videos || [])[0] || '', price: Number(product.price), stockQty: product.stockQty === '' || product.stockQty == null ? undefined : Number(product.stockQty), sizeStock: product.sizeStock ? Object.fromEntries(Object.entries(product.sizeStock).map(([s, v]) => [s, Number(v) || 0])) : undefined }); }} className="adm-card p-6 md:p-8 mb-8 space-y-6"><div className="flex items-center justify-between"><h3 className={`text-base font-semibold ${theme.fontHeading}`}>{product.id ? 'Edit product' : 'Add product'}</h3><button type="button" onClick={() => setProduct(null)} className="text-xs opacity-60">Cancel</button></div><div className="grid grid-cols-1 md:grid-cols-2 gap-4"><Field label="Product name" value={product.name} onChange={(value) => update('name', value)} required /><Field label="Inspired by / movie" value={product.movie} onChange={(value) => update('movie', value)} /><Field label="Price" type="number" value={product.price} onChange={(value) => update('price', value)} required /><Field label="SKU" value={product.sku} onChange={(value) => update('sku', value)} /><Field label="HSN code (printed on GST invoices)" value={product.hsn || ''} onChange={(value) => update('hsn', value.replace(/\D/g, '').slice(0, 8))} /><Field label="Category" value={product.category} onChange={(value) => update('category', value)} options={categories} /><ListField label="Sizes (comma separated)" value={product.sizes} onChange={(list) => update('sizes', list)} /><ListField label="Colours (comma separated, used by the shop's colour filter)" value={product.colors} onChange={(list) => update('colors', list)} />{!useSizeStock && <Field label="Stock quantity (optional)" type="number" value={product.stockQty ?? ''} onChange={(value) => update('stockQty', value)} />}<label className="flex items-center gap-3 pt-6"><input type="checkbox" checked={!!product.bestSeller} onChange={(event) => update('bestSeller', event.target.checked)} className="w-4 h-4" /><span className="text-sm font-medium text-[color:var(--adm-muted)]">Best seller badge</span></label></div><div className="border-t border-[color:var(--adm-line)] pt-4"><label className="flex items-center gap-3 mb-4"><input type="checkbox" checked={useSizeStock} onChange={(event) => toggleSizeStock(event.target.checked)} className="w-4 h-4" /><span className="text-sm font-medium text-[color:var(--adm-muted)]">Track stock per size</span></label>{useSizeStock && <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">{(product.sizes || []).map((size) => <label key={size} className="block"><span className="block text-sm font-medium text-[color:var(--adm-muted)] mb-1">{size}</span><input type="number" min="0" value={product.sizeStock?.[size] ?? 0} onChange={(event) => updateSizeStock(size, event.target.value)} className="w-full px-3 py-2 bg-transparent border border-[color:var(--adm-line)] focus:border-current outline-none" /></label>)}</div>}</div><div><label className="block text-sm font-medium text-[color:var(--adm-muted)] mb-2">Description</label><textarea required rows="4" value={product.description} onChange={(event) => update('description', event.target.value)} className="w-full bg-transparent border border-[color:var(--adm-line)] px-4 py-3 outline-none resize-y" /></div><div className="grid grid-cols-1 md:grid-cols-3 gap-4"><MediaUpload label="Cover photo" icon={ImagePlus} value={product.image} accept="image/*" onChange={(event) => upload(event, 'image')} /></div><MediaList label="Extra photos" hint="shown after the cover photo" kind="photo" items={product.gallery || []} onAdd={(event) => uploadMany(event, 'gallery', 'photo')} onRemove={(index) => removeMedia('gallery', index)} onMove={(index) => moveMedia('gallery', index)} /><MediaList label="Videos" kind="video" items={product.videos || []} onAdd={(event) => uploadMany(event, 'videos', 'video')} onRemove={(index) => removeMedia('videos', index)} onMove={(index) => moveMedia('videos', index)} />{uploading && <p className="text-sm font-medium text-[color:var(--adm-peacock)]" role="status">{uploading} Keep this page open until it finishes.</p>}{mediaError && <p className="text-sm text-red-600" role="alert">{mediaError}</p>}<button type="submit" disabled={!!uploading} className="inline-flex items-center gap-2 px-6 py-3 text-white text-sm font-semibold disabled:opacity-50" style={{ backgroundColor: theme.accentColor }}><Save size={15} /> {uploading ? 'Uploading…' : 'Save product'}</button></form>;
+  return <form onSubmit={(event) => { event.preventDefault(); saveProduct({ ...product, video: (product.videos || [])[0] || '', price: Number(product.price), stockQty: product.stockQty === '' || product.stockQty == null ? undefined : Number(product.stockQty), sizeStock: product.sizeStock ? Object.fromEntries(Object.entries(product.sizeStock).map(([s, v]) => [s, Number(v) || 0])) : undefined }); }} className="adm-card p-6 md:p-8 mb-8 space-y-6"><div className="flex items-center justify-between"><h3 className={`text-base font-semibold ${theme.fontHeading}`}>{product.id ? 'Edit product' : 'Add product'}</h3><button type="button" onClick={() => setProduct(null)} className="text-xs opacity-60">Cancel</button></div><div className="grid grid-cols-1 md:grid-cols-2 gap-4"><Field label="Product name" value={product.name} onChange={(value) => update('name', value)} required /><Field label="Inspired by / movie" value={product.movie} onChange={(value) => update('movie', value)} /><Field label="Price" type="number" value={product.price} onChange={(value) => update('price', value)} required /><Field label="SKU" value={product.sku} onChange={(value) => update('sku', value)} /><Field label="HSN code (printed on GST invoices)" value={product.hsn || ''} onChange={(value) => update('hsn', value.replace(/\D/g, '').slice(0, 8))} /><Field label="Category" value={product.category} onChange={(value) => update('category', value)} options={categories} /><ListField label="Sizes (comma separated)" value={product.sizes} onChange={(list) => update('sizes', list)} /><ListField label="Colours (comma separated, used by the shop's colour filter)" value={product.colors} onChange={(list) => update('colors', list)} />{!useSizeStock && <Field label="Stock quantity (optional)" type="number" value={product.stockQty ?? ''} onChange={(value) => update('stockQty', value)} />}<label className="flex items-center gap-3 pt-6"><input type="checkbox" checked={!!product.bestSeller} onChange={(event) => update('bestSeller', event.target.checked)} className="w-4 h-4" /><span className="text-sm font-medium text-[color:var(--adm-muted)]">Best seller badge</span></label></div><div className="border-t border-[color:var(--adm-line)] pt-4"><label className="flex items-center gap-3 mb-4"><input type="checkbox" checked={useSizeStock} onChange={(event) => toggleSizeStock(event.target.checked)} className="w-4 h-4" /><span className="text-sm font-medium text-[color:var(--adm-muted)]">Track stock per size</span></label>{useSizeStock && <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">{(product.sizes || []).map((size) => <label key={size} className="block"><span className="block text-sm font-medium text-[color:var(--adm-muted)] mb-1">{size}</span><input type="number" min="0" value={product.sizeStock?.[size] ?? 0} onChange={(event) => updateSizeStock(size, event.target.value)} className="w-full px-3 py-2 bg-transparent border border-[color:var(--adm-line)] focus:border-current outline-none" /></label>)}</div>}</div><div><label className="block text-sm font-medium text-[color:var(--adm-muted)] mb-2">Description</label><textarea required rows="4" value={product.description} onChange={(event) => update('description', event.target.value)} className="w-full bg-transparent border border-[color:var(--adm-line)] px-4 py-3 outline-none resize-y" /></div><fieldset className="rounded-lg border border-[color:var(--adm-line)] p-4 md:p-5 space-y-4"><legend className="px-1 font-semibold">The story behind this piece <span className="font-normal text-[color:var(--adm-muted)]">(optional)</span></legend><p className="text-sm text-[color:var(--adm-muted)] -mt-1">How it was designed, where the idea came from, who wove it. Shown as “The story” on the product page. Leave empty to hide it.</p><Field label="Story title" value={product.storyTitle || ''} onChange={(value) => update('storyTitle', value)} /><div><label htmlFor="product-story" className="block text-sm font-medium text-[color:var(--adm-muted)] mb-2">Story</label><textarea id="product-story" rows="7" value={product.story || ''} onChange={(event) => update('story', event.target.value)} placeholder="It began with my grandmother’s wedding saree… (leave a blank line between paragraphs)" className="w-full bg-transparent border border-[color:var(--adm-line)] px-4 py-3 outline-none resize-y leading-relaxed" /><p className="mt-1.5 text-xs text-[color:var(--adm-muted)]">{(product.story || '').trim() ? `${(product.story || '').trim().split(/\s+/).length} words. 80–200 reads best.` : 'Tip: the moment of inspiration, the design choices (motif, colour, weave), and the hands that made it.'}</p></div><div className="grid grid-cols-1 md:grid-cols-2 gap-4"><Field label="Signed by (optional)" value={product.storyAuthor || ''} onChange={(value) => update('storyAuthor', value)} /><Field label="Photo caption (optional)" value={product.storyCaption || ''} onChange={(value) => update('storyCaption', value)} /></div><div className="grid grid-cols-1 md:grid-cols-3 gap-4"><MediaUpload label="Story photo (sketch, swatch or inspiration)" icon={ImagePlus} value={product.storyImage || ''} accept="image/*" onChange={(event) => upload(event, 'storyImage')} /></div>{product.storyImage && <button type="button" onClick={() => update('storyImage', '')} className="text-sm font-medium text-[color:var(--adm-arakku)]">Remove story photo</button>}</fieldset><div className="grid grid-cols-1 md:grid-cols-3 gap-4"><MediaUpload label="Cover photo" icon={ImagePlus} value={product.image} accept="image/*" onChange={(event) => upload(event, 'image')} /></div>{product.image && <CoverPreview src={product.image} focus={product.imageFocus} onFocus={(value) => update('imageFocus', value)} />}<MediaList label="Extra photos" hint="shown after the cover photo" kind="photo" items={product.gallery || []} onAdd={(event) => uploadMany(event, 'gallery', 'photo')} onRemove={(index) => removeMedia('gallery', index)} onMove={(index) => moveMedia('gallery', index)} /><MediaList label="Videos" kind="video" items={product.videos || []} onAdd={(event) => uploadMany(event, 'videos', 'video')} onRemove={(index) => removeMedia('videos', index)} onMove={(index) => moveMedia('videos', index)} />{uploading && <p className="text-sm font-medium text-[color:var(--adm-peacock)]" role="status">{uploading} Keep this page open until it finishes.</p>}{mediaError && <p className="text-sm text-red-600" role="alert">{mediaError}</p>}<button type="submit" disabled={!!uploading} className="inline-flex items-center gap-2 px-6 py-3 text-white text-sm font-semibold disabled:opacity-50" style={{ backgroundColor: theme.accentColor }}><Save size={15} /> {uploading ? 'Uploading…' : 'Save product'}</button></form>;
 }
 
 // Comma-separated list input. Keeps the text exactly as typed (so "S, " can be
@@ -1437,7 +1656,7 @@ function AdminLogin({ theme, login, error, setError }) {
     try { await login(email, password); } catch (loginError) { setError(loginError.message); } finally { setSubmitting(false); }
   };
 
-  return <div className="admin-app min-h-screen flex flex-col"><Seo path="/admin" title="Admin Login" noindex /><header className="text-white bg-[color:var(--adm-peacock)]"><div className="h-14 md:h-16 px-4 md:px-7 flex items-center font-tradition text-[21px] md:text-2xl">{SITE_CONFIG.name}</div><TempleBorder /></header><main className="flex-1 flex flex-col items-center justify-center px-4 py-16 w-full"><div className="adm-card w-full max-w-sm p-7 md:p-8"><h1 className={`text-xl font-semibold tracking-tight ${theme.fontHeading}`}>Sign in to the store admin</h1><p className="text-sm text-[color:var(--adm-muted)] mt-2 mb-7">Orders, products, customers and settings.</p><form onSubmit={submit} className="space-y-5"><label className="block"><span className="block text-sm font-medium text-[color:var(--adm-muted)] mb-2">Email</span><input required type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="username" className="w-full bg-transparent border border-[color:var(--adm-line)] px-4 py-3 outline-none" /></label><label className="block"><span className="block text-sm font-medium text-[color:var(--adm-muted)] mb-2">Password</span><input required type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" className="w-full bg-transparent border border-[color:var(--adm-line)] px-4 py-3 outline-none" /></label>{error && <p className="text-sm text-red-600" role="alert">{error}</p>}<button disabled={submitting} className="w-full py-3 text-white text-sm font-semibold disabled:opacity-50" style={{ backgroundColor: theme.accentColor }}>{submitting ? 'Signing in…' : 'Sign in'}</button></form></div><Link to="/" className="mt-6 text-sm text-[color:var(--adm-muted)] hover:text-[color:var(--adm-ink)] underline underline-offset-4">Back to the store</Link></main></div>;
+  return <div className="admin-app min-h-screen flex flex-col"><Seo path="/admin" title="Admin Login" noindex /><header className="text-white bg-[color:var(--adm-peacock)]"><div className="h-14 md:h-16 px-4 md:px-7 flex items-center"><BrandLogo size="sm" accent="#E3B75A" /></div><TempleBorder /></header><main className="flex-1 flex flex-col items-center justify-center px-4 py-16 w-full"><div className="adm-card w-full max-w-sm p-7 md:p-8"><h1 className={`text-xl font-semibold tracking-tight ${theme.fontHeading}`}>Sign in to the store admin</h1><p className="text-sm text-[color:var(--adm-muted)] mt-2 mb-7">Orders, products, customers and settings.</p><form onSubmit={submit} className="space-y-5"><label className="block"><span className="block text-sm font-medium text-[color:var(--adm-muted)] mb-2">Email</span><input required type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="username" className="w-full bg-transparent border border-[color:var(--adm-line)] px-4 py-3 outline-none" /></label><label className="block"><span className="block text-sm font-medium text-[color:var(--adm-muted)] mb-2">Password</span><input required type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" className="w-full bg-transparent border border-[color:var(--adm-line)] px-4 py-3 outline-none" /></label>{error && <p className="text-sm text-red-600" role="alert">{error}</p>}<button disabled={submitting} className="w-full py-3 text-white text-sm font-semibold disabled:opacity-50" style={{ backgroundColor: theme.accentColor }}>{submitting ? 'Signing in…' : 'Sign in'}</button></form></div><Link to="/" className="mt-6 text-sm text-[color:var(--adm-muted)] hover:text-[color:var(--adm-ink)] underline underline-offset-4">Back to the store</Link></main></div>;
 }
 
 function MyAccount({ admin, theme, forced = false, onChanged }) {
@@ -1462,7 +1681,8 @@ function MyAccount({ admin, theme, forced = false, onChanged }) {
 
 async function uploadMedia(file) {
   const formData = new FormData();
-  formData.append('file', file);
+  // Photos are resized, turned upright and compressed in the browser first.
+  formData.append('file', await prepareImage(file));
   const response = await fetch('/api/admin/media', { method: 'POST', credentials: 'include', body: formData });
   // Never fall back to embedding the file in the product record: that bloats
   // the catalog every shopper downloads. Callers show the error instead.
@@ -1471,6 +1691,32 @@ async function uploadMedia(file) {
     throw new Error(body.error || 'This file could not be uploaded.');
   }
   return (await response.json()).url;
+}
+
+// How the cover photo will look in the shop: the 3:4 product card and the cart
+// thumbnail, with a crop focus (top / centre / bottom) and advice for
+// landscape, very tall or low-resolution photos.
+function CoverPreview({ src, focus = 'center', onFocus }) {
+  const [size, setSize] = useState(null);
+  useEffect(() => { setSize(null); }, [src]);
+  const advice = size ? photoAdvice(size.width, size.height) : [];
+  const tone = { ok: 'text-[#0F6B45]', info: 'text-[#5E4214]', warn: 'text-[color:var(--adm-arakku)]' };
+  return <div className="rounded-lg border border-[color:var(--adm-line)] p-4">
+    <div className="flex flex-wrap items-start gap-5">
+      <figure className="w-36 shrink-0"><div className="aspect-[3/4] overflow-hidden rounded bg-[color:var(--adm-canvas)]"><img src={src} alt="Cover photo as a shop card" onLoad={(event) => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} className="h-full w-full object-cover" style={{ objectPosition: focusPosition(focus) }} /></div><figcaption className="mt-1.5 text-xs text-[color:var(--adm-muted)]">Shop and product page</figcaption></figure>
+      <figure className="w-16 shrink-0"><div className="h-[85px] overflow-hidden rounded bg-[color:var(--adm-canvas)]"><img src={src} alt="" className="h-full w-full object-cover" style={{ objectPosition: focusPosition(focus) }} /></div><figcaption className="mt-1.5 text-xs text-[color:var(--adm-muted)]">Cart</figcaption></figure>
+      <div className="min-w-[220px] flex-1 space-y-3">
+        <div>
+          <p className="text-sm font-semibold mb-2">Crop focus</p>
+          <div className="inline-flex rounded-lg border border-[color:var(--adm-line)] overflow-hidden" role="radiogroup" aria-label="Crop focus">
+            {[['top', 'Top (face)'], ['center', 'Centre'], ['bottom', 'Bottom (border, hem)']].map(([value, label]) => <button key={value} type="button" role="radio" aria-checked={focus === value} onClick={() => onFocus(value)} className={`!rounded-none px-3 h-9 text-sm ${focus === value ? 'bg-[color:var(--adm-peacock)] text-white font-semibold' : 'bg-white hover:bg-[color:var(--adm-canvas)]'}`}>{label}</button>)}
+          </div>
+        </div>
+        <ul className="space-y-1 text-sm">{advice.map((item) => <li key={item.text} className={tone[item.level]}>{item.text}</li>)}</ul>
+        <p className="text-xs text-[color:var(--adm-muted)]">The full photo is always shown when a shopper taps to zoom. New photos are resized to {MAX_EDGE} px and compressed automatically.</p>
+      </div>
+    </div>
+  </div>;
 }
 
 function MediaList({ label, hint, kind, items, onAdd, onRemove, onMove }) {

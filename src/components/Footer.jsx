@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useTheme } from '../context/ThemeContext.jsx';
 import { useCatalog } from '../context/CatalogContext.jsx';
 import { useCustomerAuth } from '../context/CustomerAuthContext.jsx';
+import BrandLogo from './BrandLogo.jsx';
 import { SITE_CONFIG } from '../data/siteConfig.js';
 import { POLICY_PAGES } from '../pages/Policy.jsx';
 
@@ -19,9 +20,9 @@ export default function Footer() {
     <footer className={`pt-20 pb-10 border-t ${isDark ? 'border-gray-800' : 'border-gray-200'}`}>
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-2 md:grid-cols-5 gap-12">
         <div className="col-span-2">
-          <p className={`text-3xl font-bold tracking-tighter mb-6 ${theme.fontHeading}`}>
-            {SITE_CONFIG.name.toUpperCase()}<span style={{ color: theme.accentColor }}>.</span>
-          </p>
+          <Link to="/" aria-label={`${SITE_CONFIG.name} home`} className="inline-block mb-6">
+            <BrandLogo accent={theme.accentColor} size="md" />
+          </Link>
           <p className="opacity-60 max-w-sm mb-4 font-light">{SITE_CONFIG.tagline}</p>
           <Link to="/shipping" className="opacity-50 text-xs uppercase tracking-widest hover:opacity-80 transition-opacity">
             Shipping to {SITE_CONFIG.shipsTo.map((r) => r.name).join(', ')}

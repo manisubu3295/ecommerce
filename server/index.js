@@ -10,12 +10,13 @@ import pg from 'pg';
 import { PRODUCTS } from '../src/data/products.js';
 import { SITE_CONFIG } from '../src/data/siteConfig.js';
 import { CITIES } from '../src/data/locations.js';
-import { calculateOrderTotals } from '../src/lib/pricing.js';
+import { calculateOrderTotals, shippingFeeFor, validateShippingRates } from '../src/lib/pricing.js';
 import { creditNoteTax, financialYear, formatInvoiceNumber, renderCreditNoteHtml, renderInvoiceHtml } from '../src/lib/invoice.js';
 import { COUNTRIES, formatAddress, phoneCandidates, stateCode, validateAddress, validateBusinessSettings } from '../src/lib/address.js';
 import { normalizeWhatsAppNumber } from '../src/lib/whatsapp.js';
 import { validatePolicySettings } from '../src/lib/policies.js';
 import { serviceList, validateServices } from '../src/lib/services.js';
+import { formatLaunchDate, isStoreOpen, validateLaunchSettings } from '../src/lib/launch.js';
 
 // Countries checkout accepts: the ones the store ships to that have address rules.
 const SHIP_COUNTRIES = SITE_CONFIG.shipsTo.map((region) => region.code).filter((code) => COUNTRIES[code]);
@@ -137,6 +138,7 @@ function createRateLimiter({ max, windowMs }) {
 const loginLimiter = createRateLimiter({ max: 5, windowMs: 15 * 60 * 1000 });
 const lookupLimiter = createRateLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
 const contactLimiter = createRateLimiter({ max: 5, windowMs: 15 * 60 * 1000 });
+const launchListLimiter = createRateLimiter({ max: 8, windowMs: 15 * 60 * 1000 });
 const reviewLimiter = createRateLimiter({ max: 5, windowMs: 15 * 60 * 1000 });
 const customerAuthLimiter = createRateLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
 // Each checkout reserves stock for 30 minutes and opens a Razorpay order, so
@@ -151,6 +153,9 @@ async function initDatabase() {
     CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
     CREATE TABLE IF NOT EXISTS admin_audit_logs (id BIGSERIAL PRIMARY KEY, admin_email TEXT, action TEXT NOT NULL, ip_address TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+    CREATE TABLE IF NOT EXISTS launch_subscribers (id BIGSERIAL PRIMARY KEY, email TEXT, phone TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), notified_at TIMESTAMPTZ);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_launch_subscribers_email ON launch_subscribers (lower(email)) WHERE email IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_launch_subscribers_phone ON launch_subscribers (phone) WHERE phone IS NOT NULL;
     CREATE TABLE IF NOT EXISTS contact_messages (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
     CREATE TABLE IF NOT EXISTS reviews (id BIGSERIAL PRIMARY KEY, product_id BIGINT NOT NULL, name TEXT NOT NULL, rating SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5), comment TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
     CREATE INDEX IF NOT EXISTS idx_reviews_product_id ON reviews (product_id);
@@ -345,9 +350,25 @@ function publicOrderView(order) {
     returnRequest: request(order.returnRequest),
     refundRequest: request(order.refundRequest),
     cancelReason: order.cancelReason || null,
+    cancelNote: order.cancelNote || null,
+    refundStatus: refundStatus(order),
     refunds: (order.refunds || []).map((refund) => ({ id: refund.id, amount: refund.amount, method: refund.method, at: refund.at, creditNoteNumber: refund.creditNote?.number || null })),
     refundedTotal: order.refundedTotal || 0,
   };
+}
+
+const isOrderPaid = (order) => Boolean(order.paymentId) || order.paymentMethod === 'demo';
+
+// What the customer is told about their money: refunded (in full or part),
+// a refund still to come (cancelled and paid, not yet refunded), or nothing.
+function refundStatus(order) {
+  if (!isOrderPaid(order)) return null;
+  const total = Math.round(Number(order.total) * 100) / 100;
+  const refunded = Math.round(Number(order.refundedTotal || 0) * 100) / 100;
+  const last = (order.refunds || [])[(order.refunds || []).length - 1];
+  if (refunded > 0) return { state: refunded >= total ? 'refunded' : 'partial', amount: refunded, total, method: last?.method || null, at: last?.at || null };
+  if (order.status === 'cancelled' && !order.refundWaived) return { state: 'pending', amount: total, total };
+  return null;
 }
 
 function siteUrl(path = '/') {
@@ -392,6 +413,7 @@ async function getPricingSettings(queryable = pool) {
     taxRatePercent: Number.isFinite(saved.taxRatePercent) ? saved.taxRatePercent : SITE_CONFIG.tax.ratePercent,
     shippingFee: Number.isFinite(saved.shippingFee) ? saved.shippingFee : SITE_CONFIG.shippingFee,
     freeShippingThreshold: saved.freeShippingThreshold ?? SITE_CONFIG.freeShippingThreshold,
+    shippingRates: saved.shippingRates && typeof saved.shippingRates === 'object' ? saved.shippingRates : {},
   };
 }
 
@@ -561,7 +583,7 @@ async function releaseExpiredPendingOrders() {
     } finally {
       client.release();
     }
-    if (confirmedOrder) sendMail(orderConfirmationEmail(confirmedOrder, null));
+    if (confirmedOrder) announceConfirmedOrder(confirmedOrder, null);
   }
 }
 
@@ -595,6 +617,109 @@ function shipmentEmail(order) {
     subject: delivered ? `Your order ${order.id} has been delivered — ${SITE_CONFIG.name}` : `Your order ${order.id} has shipped — ${SITE_CONFIG.name}`,
     text: `Hi ${order.customer?.name || 'there'},\n\n${delivered ? `Your order ${order.id} has been delivered. We hope you love it!` : `Good news — your order ${order.id} is on the way.`}${tracking}\n\nOrder status: ${siteUrl('/track-order')} (use your email and mobile number)\n\nThank you for shopping with ${SITE_CONFIG.name}.`,
   };
+}
+
+// --- New-order alert for the shop owner ---
+// ORDER_NOTIFY_EMAIL (one address, or several separated by commas) gets an
+// email for every paid order, however the payment was confirmed (browser,
+// Razorpay webhook or the background check), so no order goes unnoticed.
+function orderNotifyRecipients() {
+  return String(process.env.ORDER_NOTIFY_EMAIL || '').split(',').map((address) => address.trim()).filter((address) => EMAIL_PATTERN.test(address));
+}
+
+function ownerOrderEmail(order, to) {
+  const money = (value) => `${SITE_CONFIG.currency} ${Number(value || 0).toFixed(2)}`;
+  const items = (order.items || []).map((item) => {
+    const addons = (item.addonDetails || []).map((addon) => `\n      + ${addon.name} (${money(addon.price)})`).join('');
+    return `  • ${item.name}${item.size ? ` — size ${item.size}` : ''} × ${item.qty} @ ${money(item.price)}${addons}`;
+  }).join('\n');
+  const customer = order.customer || {};
+  const lines = [
+    `New order ${order.id} — ${money(order.total)}`,
+    '',
+    `Placed: ${new Date(order.createdAt || Date.now()).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} (IST)`,
+    `Paid: ${order.paymentMethod === 'demo' ? 'demo checkout (no payment taken)' : `Razorpay ${order.paymentId || ''}`.trim()}`,
+    '',
+    'Items:',
+    items || '  (none)',
+    '',
+    `Subtotal: ${money(order.subtotal)}`,
+    ...(Number(order.discount) ? [`Discount${order.couponCode ? ` (${order.couponCode})` : ''}: −${money(order.discount)}`] : []),
+    ...(Number(order.shipping) ? [`Shipping: ${money(order.shipping)}`] : []),
+    ...(Number(order.tax) ? [`Tax: ${money(order.tax)}`] : []),
+    `Total: ${money(order.total)}`,
+    '',
+    'Ship to:',
+    `  ${customer.name || ''}`,
+    `  ${customer.address || ''}`.replace(/\n/g, '\n  '),
+    `  Phone: ${customer.phone || '—'}`,
+    `  Email: ${customer.email || '—'}`,
+    '',
+    `Open it in the admin: ${siteUrl('/admin')}`,
+  ];
+  return { to, subject: `🛍️ New order ${order.id} — ${money(order.total)} — ${customer.name || 'customer'}`, text: lines.join('\n') };
+}
+
+// A one-off alert to the owner (ORDER_NOTIFY_EMAIL): cancellations, refunds,
+// customer requests. Quietly skipped when no address is configured.
+function notifyOwner(subject, lines) {
+  const recipients = orderNotifyRecipients();
+  if (!recipients.length) return;
+  sendMail({ to: recipients.join(', '), subject, text: lines.filter((line) => line !== null).join('\n') }).then((result) => {
+    if (!result.sent) console.error(`Owner alert "${subject}" was not emailed (${result.reason}).`);
+  });
+}
+
+const REFUND_METHOD_TEXT = { razorpay: 'to your original payment method through Razorpay', upi: 'by UPI', bank: 'by bank transfer', cash: 'in cash', other: '' };
+
+function refundLine(refund) {
+  const how = REFUND_METHOD_TEXT[refund.method] ?? '';
+  const timing = refund.method === 'razorpay' ? ' It usually reaches your account in 5–7 working days.' : '';
+  return `We've refunded ${formatMoney(refund.amount)}${how ? ` ${how}` : ''}.${refund.reference && refund.method !== 'razorpay' ? ` Reference: ${refund.reference}.` : ''}${timing}${refund.creditNote ? ` Credit note: ${refund.creditNote.number}.` : ''}`;
+}
+
+// Customer + owner emails for a cancelled order, with what happens to the money.
+function notifyCancellation(order, { refund = null, by = 'admin' } = {}) {
+  const status = refundStatus(order);
+  const moneyLine = refund ? refundLine(refund)
+    : status?.state === 'pending' ? `Your refund of ${formatMoney(status.amount)} will be processed shortly. We'll email you as soon as it's sent.`
+      : '';
+  if (order.customer?.email) {
+    sendMail({
+      to: order.customer.email,
+      subject: `Your order ${order.id} has been cancelled — ${SITE_CONFIG.name}`,
+      text: [
+        `Hi ${order.customer?.name || 'there'},`,
+        '',
+        `Your order ${order.id} (${formatMoney(order.total)}) has been cancelled.${order.cancelNote ? `\nReason: ${order.cancelNote}` : ''}`,
+        ...(moneyLine ? ['', moneyLine] : []),
+        '',
+        `Order details: ${siteUrl('/track-order')} (use your email and mobile number)`,
+        '',
+        `We're sorry for the inconvenience. Reply to this email if you have any questions.`,
+        SITE_CONFIG.name,
+      ].join('\n'),
+    });
+  }
+  notifyOwner(`Order ${order.id} cancelled${refund ? ` — ${formatMoney(refund.amount)} refunded` : status?.state === 'pending' ? ` — refund of ${formatMoney(status.amount)} due` : ''}`, [
+    `Order ${order.id} for ${order.customer?.name || 'a customer'} (${formatMoney(order.total)}) was cancelled by ${by}.`,
+    order.cancelNote ? `Reason: ${order.cancelNote}` : null,
+    refund ? `Refund: ${formatMoney(refund.amount)} by ${refund.method}${refund.reference ? ` (${refund.reference})` : ''}${refund.creditNote ? `, credit note ${refund.creditNote.number}` : ''}.`
+      : status?.state === 'pending' ? `Refund still due: ${formatMoney(status.amount)}. Record it in Admin → Orders once it's sent.`
+        : order.refundWaived ? 'No refund due (marked by the admin).' : 'The order was not paid, so there is nothing to refund.',
+    '',
+    `Admin: ${siteUrl('/admin')}`,
+  ]);
+}
+
+// Every confirmed order: the shopper's confirmation, plus the owner's alert.
+function announceConfirmedOrder(order, accessToken) {
+  sendMail(orderConfirmationEmail(order, accessToken));
+  const recipients = orderNotifyRecipients();
+  if (!recipients.length) return;
+  sendMail(ownerOrderEmail(order, recipients.join(', '))).then((result) => {
+    if (!result.sent) console.error(`New-order alert for ${order.id} was not emailed (${result.reason}).`);
+  });
 }
 
 function notifyShipmentChange(previous, order) {
@@ -719,7 +844,8 @@ async function recordRefund(client, order, { amount, method, reference = '', not
     razorpayRefundId = body.id;
   }
 
-  if (restock && !order.returnRestocked) await restoreStock(client, order.items);
+  const restockNow = Boolean(restock && !order.returnRestocked && !order.stockReleased);
+  if (restockNow) await restoreStock(client, order.items);
 
   const refund = {
     id: crypto.randomBytes(6).toString('hex'),
@@ -729,7 +855,7 @@ async function recordRefund(client, order, { amount, method, reference = '', not
     note: String(note || '').trim().slice(0, 300),
     at: new Date().toISOString(),
     by,
-    restocked: Boolean(restock && !order.returnRestocked),
+    restocked: restockNow,
   };
 
   if (isInvoiceIssued(order)) {
@@ -991,7 +1117,7 @@ app.get('/api/customer/orders', requireCustomer,asyncHandler(async (req, res) =>
     `SELECT payload FROM orders WHERE lower(payload->'customer'->>'email') = $1 ORDER BY created_at DESC LIMIT 50`,
     [req.customer.email.toLowerCase()]
   );
-  res.json({ orders: result.rows.map(({ payload }) => ({ id: payload.id, createdAt: payload.createdAt, status: payload.status, total: payload.total, items: payload.items, carrier: payload.carrier, trackingNumber: payload.trackingNumber, trackingUrl: payload.trackingUrl, statusHistory: publicOrderView(payload).statusHistory, invoiceNumber: payload.invoice?.seller ? payload.invoice.number : null })) });
+  res.json({ orders: result.rows.map(({ payload }) => ({ id: payload.id, createdAt: payload.createdAt, status: payload.status, total: payload.total, items: payload.items, carrier: payload.carrier, trackingNumber: payload.trackingNumber, trackingUrl: payload.trackingUrl, statusHistory: publicOrderView(payload).statusHistory, cancelNote: payload.cancelNote || null, refundStatus: refundStatus(payload), invoiceNumber: payload.invoice?.seller ? payload.invoice.number : null })) });
 }));
 
 app.get('/api/customer/addresses', requireCustomer, asyncHandler(async (req, res) => {
@@ -1073,12 +1199,16 @@ const ORDER_PAGE_SIZE = 50;
 const isOrderPacked = (order) => (order.items || []).length > 0 && order.items.every((item) => ['packed', 'shipped', 'delivered'].includes(item.fulfillmentStatus));
 
 // Builds the WHERE clause shared by the order list, its count and CSV export.
+// Cancelled after being paid, money not (fully) returned, and not marked "no refund due".
+const REFUND_DUE_SQL = `payload->>'status' = 'cancelled' AND (payload->>'paymentId' IS NOT NULL OR payload->>'paymentMethod' = 'demo') AND COALESCE((payload->>'refundWaived')::boolean, false) = false AND (payload->>'total')::float - COALESCE((payload->>'refundedTotal')::float, 0) > 0.004`;
+
 function orderFilters({ status, q, has }) {
   const where = [];
   const values = [];
   const add = (sql, value) => { values.push(value); where.push(sql.replaceAll('$?', () => `$${values.length}`)); };
   if (status && status !== 'all') add(`payload->>'status' = $?`, status);
   if (has === 'request') where.push(`(payload->'returnRequest' IS NOT NULL OR payload->'refundRequest' IS NOT NULL)`);
+  if (has === 'refund_due') where.push(`(${REFUND_DUE_SQL})`);
   const text = String(q || '').trim();
   if (text) {
     const like = `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
@@ -1095,14 +1225,18 @@ function orderFilters({ status, q, has }) {
 // Everything the Today page and the nav counts need, computed in the database.
 app.get('/api/admin/summary', requireAdmin, asyncHandler(async (req, res) => {
   const since = req.query.since && !Number.isNaN(Date.parse(req.query.since)) ? new Date(req.query.since).toISOString() : null;
-  const [byStatus, requests, messages, questions, toShip, recent, customers, unread] = await Promise.all([
+  const [byStatus, requests, messages, questions, toShip, recent, customers, recentRefunds, refundsDue, recentCancels, unread] = await Promise.all([
     pool.query(`SELECT payload->>'status' AS status, COUNT(*)::int AS count FROM orders GROUP BY 1`),
     pool.query(`SELECT COUNT(*)::int AS count FROM orders WHERE payload->'returnRequest'->>'status' = 'pending' OR payload->'refundRequest'->>'status' = 'pending'`),
     pool.query(`SELECT COUNT(*)::int AS count FROM contact_messages WHERE status = 'new'`),
     pool.query(`SELECT COUNT(*)::int AS count FROM product_questions WHERE status = 'pending'`),
     pool.query(`SELECT payload FROM orders WHERE payload->>'status' = 'processing' ORDER BY created_at ASC LIMIT 1000`),
-    pool.query(`SELECT created_at, (payload->>'total')::float AS total FROM orders WHERE payload->>'status' IN ('processing', 'shipped', 'delivered') AND created_at >= NOW() - INTERVAL '28 days'`),
+    // Net of any partial refunds; cancelled orders aren't sales at all.
+    pool.query(`SELECT created_at, (payload->>'total')::float - COALESCE((payload->>'refundedTotal')::float, 0) AS total FROM orders WHERE payload->>'status' IN ('processing', 'shipped', 'delivered') AND created_at >= NOW() - INTERVAL '28 days'`),
     pool.query('SELECT COUNT(*)::int AS count FROM customers'),
+    pool.query(`SELECT r->>'at' AS at, (r->>'amount')::float AS amount FROM orders, jsonb_array_elements(COALESCE(payload->'refunds', '[]'::jsonb)) AS r WHERE (r->>'at')::timestamptz >= NOW() - INTERVAL '28 days'`),
+    pool.query(`SELECT COUNT(*)::int AS count, COALESCE(SUM((payload->>'total')::float - COALESCE((payload->>'refundedTotal')::float, 0)), 0) AS amount FROM orders WHERE ${REFUND_DUE_SQL}`),
+    pool.query(`SELECT COUNT(*)::int AS count FROM orders WHERE payload->>'status' = 'cancelled' AND COALESCE(payload->>'cancelReason', '') <> 'payment_timeout' AND created_at >= NOW() - INTERVAL '14 days'`),
     since ? pool.query('SELECT (SELECT COUNT(*) FROM orders WHERE created_at > $1) + (SELECT COUNT(*) FROM contact_messages WHERE created_at > $1) + (SELECT COUNT(*) FROM reviews WHERE created_at > $1) AS count', [since]) : null,
   ]);
   const statusCounts = Object.fromEntries(byStatus.rows.map((row) => [row.status, row.count]));
@@ -1118,7 +1252,11 @@ app.get('/api/admin/summary', requireAdmin, asyncHandler(async (req, res) => {
       pendingRequests: requests.rows[0].count,
       newMessages: messages.rows[0].count,
       pendingQuestions: questions.rows[0].count,
+      refundsDue: refundsDue.rows[0].count,
+      cancelledLast14Days: recentCancels.rows[0].count,
     },
+    refundsDueAmount: roundMoney(refundsDue.rows[0].amount),
+    recentRefunds: recentRefunds.rows.map((row) => ({ at: row.at, amount: row.amount })),
     toPack: toPack.slice(0, 8),
     recentSales: recent.rows.map((row) => ({ createdAt: row.created_at, total: row.total })),
     registeredCustomers: customers.rows[0].count,
@@ -1160,8 +1298,11 @@ const sendCsv = (res, filename, rows) => {
 app.get('/api/admin/orders.csv', requireAdmin, asyncHandler(async (req, res) => {
   const { where, values } = orderFilters(req.query);
   const result = await pool.query(`SELECT payload FROM orders${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC`, values);
-  const rows = [['Order ID', 'Date', 'Customer', 'Email', 'Phone', 'Address', 'Status', 'Payment', 'Invoice', 'Coupon', 'Total', 'Refunded']];
-  for (const { payload: o } of result.rows) rows.push([o.id, new Date(o.createdAt).toISOString().slice(0, 10), o.customer?.name, o.customer?.email, o.customer?.phone, o.customer?.address, o.status, o.paymentId || o.paymentMethod, o.invoice?.seller ? o.invoice.number : '', o.couponCode, o.total, o.refundedTotal || 0]);
+  const rows = [['Order ID', 'Date', 'Customer', 'Email', 'Phone', 'Address', 'Status', 'Payment', 'Invoice', 'Coupon', 'Total', 'Refunded', 'Net', 'Refund status', 'Cancelled on', 'Cancel reason']];
+  for (const { payload: o } of result.rows) {
+    const refund = refundStatus(o);
+    rows.push([o.id, new Date(o.createdAt).toISOString().slice(0, 10), o.customer?.name, o.customer?.email, o.customer?.phone, o.customer?.address, o.status, o.paymentId || o.paymentMethod, o.invoice?.seller ? o.invoice.number : '', o.couponCode, o.total, o.refundedTotal || 0, o.status === 'cancelled' ? 0 : roundMoney(Number(o.total) - (o.refundedTotal || 0)), refund ? (refund.state === 'pending' ? 'due' : refund.state) : (o.refundWaived ? 'none due' : ''), o.cancelledAt ? o.cancelledAt.slice(0, 10) : '', o.cancelNote || (o.cancelReason || '').replace(/_/g, ' ')]);
+  }
   sendCsv(res, `orders-${new Date().toISOString().slice(0, 10)}.csv`, rows);
 }));
 
@@ -1339,6 +1480,66 @@ app.get('/sitemap.xml', asyncHandler(async (req, res) => {
   res.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${body}\n</urlset>\n`);
 }));
 
+// --- Launch list ("Notify me" on the Grand Opening page) ---
+// One field: an email address or a WhatsApp number. Emails get a "You're on
+// the list" note now and a "We're open" email when the owner sends it;
+// WhatsApp numbers are exported for the owner to message.
+app.post('/api/launch/subscribe', asyncHandler(async (req, res) => {
+  if (!launchListLimiter.consume(req.ip)) return res.status(429).json({ error: 'Too many tries. Please try again shortly.' });
+  const raw = String(req.body?.contact || '').trim().slice(0, 200);
+  const email = EMAIL_PATTERN.test(raw) ? raw.toLowerCase() : null;
+  const phone = email ? null : normalizeWhatsAppNumber(raw) || null;
+  if (!email && !phone) return res.status(400).json({ error: 'Enter your email or a WhatsApp number.' });
+  const result = await pool.query(
+    email
+      ? 'INSERT INTO launch_subscribers (email) VALUES ($1) ON CONFLICT (lower(email)) WHERE email IS NOT NULL DO NOTHING RETURNING id'
+      : 'INSERT INTO launch_subscribers (phone) VALUES ($1) ON CONFLICT (phone) WHERE phone IS NOT NULL DO NOTHING RETURNING id',
+    [email || phone]
+  );
+  if (email && result.rowCount) {
+    const launchRow = await pool.query(`SELECT value FROM settings WHERE key = 'launch'`);
+    const when = formatLaunchDate(launchRow.rows[0]?.value, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    sendMail({
+      to: email,
+      subject: `You're on the list — ${SITE_CONFIG.name} opens ${when}`,
+      text: `Thank you for your interest in ${SITE_CONFIG.name}.\n\nOur doors open on ${when}. We'll email you the moment they do, so you can be among the first to see the collection.\n\n${siteUrl('/')}\n\n${SITE_CONFIG.name}`,
+    });
+  }
+  res.status(201).json({ ok: true, via: email ? 'email' : 'whatsapp' });
+}));
+
+app.get('/api/admin/launch/subscribers', requireAdmin, asyncHandler(async (req, res) => {
+  const result = await pool.query(`SELECT COUNT(*) FILTER (WHERE email IS NOT NULL)::int AS emails, COUNT(*) FILTER (WHERE phone IS NOT NULL)::int AS phones, COUNT(*) FILTER (WHERE email IS NOT NULL AND notified_at IS NULL)::int AS waiting FROM launch_subscribers`);
+  res.json(result.rows[0]);
+}));
+
+app.get('/api/admin/launch/subscribers.csv', requireAdmin, asyncHandler(async (req, res) => {
+  const result = await pool.query('SELECT email, phone, created_at, notified_at FROM launch_subscribers ORDER BY created_at');
+  const rows = [['Email', 'WhatsApp', 'Signed up', 'Opening email sent', 'WhatsApp link']];
+  for (const row of result.rows) rows.push([row.email || '', row.phone ? `+${row.phone}` : '', row.created_at.toISOString().slice(0, 16).replace('T', ' '), row.notified_at ? row.notified_at.toISOString().slice(0, 16).replace('T', ' ') : '', row.phone ? `https://wa.me/${row.phone}` : '']);
+  sendCsv(res, `launch-list-${new Date().toISOString().slice(0, 10)}.csv`, rows);
+}));
+
+// "We're open" to every email on the list not yet told. Only once the store
+// is actually open, so nobody is sent to a closed shop.
+app.post('/api/admin/launch/notify', requireAdmin, requireOwner, asyncHandler(async (req, res) => {
+  if (!(await storeIsOpen())) return res.status(409).json({ error: 'Open the store first, then send the opening email.' });
+  if (!isEmailConfigured()) return res.status(503).json({ error: 'Email sending isn’t set up on the server (SMTP settings).' });
+  const pending = await pool.query('SELECT id, email FROM launch_subscribers WHERE email IS NOT NULL AND notified_at IS NULL ORDER BY id LIMIT 2000');
+  let sent = 0;
+  let failed = 0;
+  for (const row of pending.rows) {
+    const result = await sendMail({
+      to: row.email,
+      subject: `We're open — welcome to ${SITE_CONFIG.name}`,
+      text: `The ribbon is cut and our doors are open!\n\nThank you for waiting with us. Kanjeevaram silks, pattu half-sarees and cinema-inspired couture are ready for you:\n\n${siteUrl('/shop')}\n\nWith love,\n${SITE_CONFIG.name}`,
+    });
+    if (result.sent) { sent += 1; await pool.query('UPDATE launch_subscribers SET notified_at = NOW() WHERE id = $1', [row.id]); } else failed += 1;
+  }
+  await pool.query('INSERT INTO admin_audit_logs (admin_email, action, ip_address) VALUES ($1, $2, $3)', [req.admin.email, `launch_email_sent:${sent}:${failed}`, req.ip]);
+  res.json({ sent, failed });
+}));
+
 app.post('/api/contact', asyncHandler(async (req, res) => {
   const { name, email, message } = req.body || {};
   if (!name?.trim() || !email?.trim() || !message?.trim()) return res.status(400).json({ error: 'Name, email and message are required.' });
@@ -1514,7 +1715,7 @@ app.post('/api/admin/orders/:id/refunds', requireAdmin, asyncHandler(async (req,
     const latest = updated.refunds[updated.refunds.length - 1];
     await client.query('INSERT INTO admin_audit_logs (admin_email, action, ip_address) VALUES ($1, $2, $3)', [req.admin.email, `refund_recorded:${updated.id}:${latest.amount}:${latest.method}${latest.creditNote ? `:${latest.creditNote.number}` : ''}`, req.ip]);
     await client.query('COMMIT');
-    if (updated.customer?.email) sendMail({ to: updated.customer.email, subject: `Refund for order ${updated.id}`, text: `We've refunded ${formatMoney(latest.amount)} for order ${updated.id}${latest.method === 'razorpay' ? ' to your original payment method. It usually reaches your account in 5–7 working days' : ''}.${latest.creditNote ? ` Credit note: ${latest.creditNote.number}.` : ''}` });
+    notifyRefund(updated, latest, req.admin.email);
     res.status(201).json(updated);
   } catch (error) {
     await client.query('ROLLBACK');
@@ -1522,6 +1723,67 @@ app.post('/api/admin/orders/:id/refunds', requireAdmin, asyncHandler(async (req,
   } finally {
     client.release();
   }
+}));
+
+function notifyRefund(order, refund, by) {
+  if (order.customer?.email) {
+    sendMail({ to: order.customer.email, subject: `Refund for order ${order.id} — ${SITE_CONFIG.name}`, text: `Hi ${order.customer?.name || 'there'},\n\n${refundLine(refund)}\n\nOrder details: ${siteUrl('/track-order')} (use your email and mobile number)\n\n${SITE_CONFIG.name}` });
+  }
+  notifyOwner(`Refund of ${formatMoney(refund.amount)} for order ${order.id}`, [
+    `${by} refunded ${formatMoney(refund.amount)} by ${refund.method}${refund.reference ? ` (${refund.reference})` : ''} for order ${order.id} (${order.customer?.name || 'customer'}).`,
+    `Refunded so far: ${formatMoney(order.refundedTotal)} of ${formatMoney(order.total)}.`,
+    refund.creditNote ? `Credit note: ${refund.creditNote.number}` : null,
+    '',
+    `Admin: ${siteUrl('/admin')}`,
+  ]);
+}
+
+// Cancel an order and, if it was paid, refund it (now, or record that it's
+// still due, or mark that none is owed): one step, one set of emails.
+// body: { reason, refund: { mode: 'razorpay' | 'manual' | 'later' | 'none', amount, method, reference } }
+app.post('/api/admin/orders/:id/cancel', requireAdmin, asyncHandler(async (req, res) => {
+  const reason = String(req.body?.reason || '').trim().slice(0, 300);
+  const plan = req.body?.refund || {};
+  const mode = ['razorpay', 'manual', 'later', 'none'].includes(plan.mode) ? plan.mode : 'later';
+  const client = await pool.connect();
+  let order;
+  let refund = null;
+  try {
+    await client.query('BEGIN');
+    const result = await client.query('SELECT payload FROM orders WHERE id = $1 FOR UPDATE', [req.params.id]);
+    if (!result.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Order not found.' }); }
+    const previous = result.rows[0].payload;
+    if (previous.status === 'cancelled') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'This order is already cancelled.' }); }
+    if (!UNSHIPPED_STATUSES.has(previous.status)) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'This order has already shipped. Use a return instead, then record the refund.' }); }
+
+    const now = new Date().toISOString();
+    order = addHistory({ ...previous, status: 'cancelled', cancelledAt: now, cancelReason: 'cancelled_by_admin', cancelNote: reason || null, cancelledBy: req.admin.email }, 'cancelled', now);
+    if (!previous.stockReleased) {
+      await restoreStock(client, previous.items);
+      order.stockReleased = true;
+    }
+    if (isOrderPaid(order)) {
+      if (mode === 'razorpay' || mode === 'manual') {
+        const remaining = roundMoney(Number(order.total) - (order.refundedTotal || 0));
+        const amount = plan.amount === undefined || plan.amount === '' || plan.amount === null ? remaining : Number(plan.amount);
+        // Stock already went back above, so recordRefund must not restock again.
+        order = await recordRefund(client, order, { amount, method: mode === 'razorpay' ? 'razorpay' : plan.method, reference: plan.reference, note: reason || 'Order cancelled', restock: false, by: req.admin.email });
+        refund = order.refunds[order.refunds.length - 1];
+      } else if (mode === 'none') {
+        order.refundWaived = true;
+      }
+    }
+    await client.query('UPDATE orders SET payload = $1 WHERE id = $2', [order, order.id]);
+    await client.query('INSERT INTO admin_audit_logs (admin_email, action, ip_address) VALUES ($1, $2, $3)', [req.admin.email, `order_cancelled:${order.id}:${refund ? `refunded:${refund.amount}:${refund.method}` : mode}`, req.ip]);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  notifyCancellation(order, { refund, by: req.admin.email });
+  res.json(order);
 }));
 
 function sendCreditNotePage(res, order, refundId) {
@@ -1601,6 +1863,8 @@ app.patch('/api/admin/orders/:id', requireAdmin, asyncHandler(async (req, res) =
       order.stockReleased = false;
       delete order.cancelReason;
       delete order.cancelledAt;
+      delete order.cancelNote;
+      delete order.refundWaived;
     }
 
     // Approving a customer's refund request: refund what's left through
@@ -1628,6 +1892,8 @@ app.patch('/api/admin/orders/:id', requireAdmin, asyncHandler(async (req, res) =
   } finally {
     client.release();
   }
+
+  if (order.status === 'cancelled' && previous.status !== 'cancelled') notifyCancellation(order, { by: req.admin.email });
 
   // Notify the customer on the transitions they actually care about.
   if (order.customer?.email) {
@@ -1662,6 +1928,17 @@ app.put('/api/admin/settings', requireAdmin, requireOwner, asyncHandler(async (r
     const raw = String(incoming.whatsapp || '').trim();
     incoming.whatsapp = raw ? normalizeWhatsAppNumber(raw) : '';
     if (raw && !incoming.whatsapp) fields.whatsapp = 'Enter a 10-digit mobile number, or include the country code (+65 …).';
+  }
+  if (incoming.pricing && typeof incoming.pricing === 'object' && 'shippingRates' in incoming.pricing) {
+    const shipCountries = Object.fromEntries(SHIP_COUNTRIES.map((code) => [code, COUNTRIES[code]]));
+    const { rates, errors } = validateShippingRates(incoming.pricing.shippingRates, shipCountries);
+    incoming.pricing = { ...incoming.pricing, shippingRates: rates };
+    for (const [key, message] of Object.entries(errors)) fields[`pricing.${key}`] = message;
+  }
+  if ('launch' in incoming) {
+    const { launch, errors } = validateLaunchSettings(incoming.launch || {});
+    incoming.launch = launch;
+    for (const [key, message] of Object.entries(errors)) fields[`launch.${key}`] = message;
   }
   if ('supportEmail' in incoming) {
     incoming.supportEmail = String(incoming.supportEmail || '').trim().toLowerCase();
@@ -1734,8 +2011,25 @@ async function resolveOptionalCustomerId(req) {
   return result.rows[0]?.customer_id || null;
 }
 
+// Before the grand opening only a signed-in admin (testing the shop) can
+// place an order; everyone else is turned away here, whatever the page shows.
+async function isSignedInAdmin(req) {
+  const token = parseCookie(req.headers.cookie)[cookieName];
+  if (!token) return false;
+  const result = await pool.query('SELECT 1 FROM sessions WHERE token_hash = $1 AND expires_at > NOW()', [hashToken(token)]);
+  return result.rowCount > 0;
+}
+
+async function storeIsOpen() {
+  const result = await pool.query(`SELECT value FROM settings WHERE key = 'launch'`);
+  return isStoreOpen(result.rows[0]?.value);
+}
+
 app.post('/api/checkout/init', asyncHandler(async (req, res) => {
   if (!checkoutLimiter.consume(req.ip)) return res.status(429).json({ error: 'Too many checkout attempts. Please try again shortly.' });
+  if (!(await storeIsOpen()) && !(await isSignedInAdmin(req))) {
+    return res.status(403).json({ error: `${SITE_CONFIG.name} is not open for orders yet. Please come back on our opening day.`, storeClosed: true });
+  }
   const { items, customer, couponCode } = req.body || {};
   // Same rules the checkout form applies, enforced here so nothing bypasses them.
   const { address: shippingAddress, errors } = validateAddress(customer?.shippingAddress || {}, SHIP_COUNTRIES);
@@ -1770,7 +2064,7 @@ app.post('/api/checkout/init', asyncHandler(async (req, res) => {
         return res.status(400).json({ error: error.message });
       }
     }
-    totals = calculateOrderTotals({ items: normalizedItems, taxRatePercent: pricing.taxRatePercent, shippingFee: pricing.shippingFee, freeShippingThreshold: pricing.freeShippingThreshold, discountAmount: couponResult?.discountAmount || 0 });
+    totals = calculateOrderTotals({ items: normalizedItems, taxRatePercent: pricing.taxRatePercent, shippingFee: shippingFeeFor(pricing, shippingAddress), freeShippingThreshold: pricing.freeShippingThreshold, discountAmount: couponResult?.discountAmount || 0 });
     if (couponResult) await client.query('UPDATE coupons SET used_count = used_count + 1 WHERE id = $1', [couponResult.coupon.id]);
 
     const status = usesGateway ? 'pending_payment' : 'processing';
@@ -1821,7 +2115,7 @@ app.post('/api/checkout/init', asyncHandler(async (req, res) => {
     }
     await pool.query(`UPDATE orders SET payload = jsonb_set(payload, '{gatewayOrderId}', to_jsonb($1::text)) WHERE id = $2`, [gatewayOrder.id, order.id]);
   } else {
-    sendMail(orderConfirmationEmail(storedOrder, accessToken));
+    announceConfirmedOrder(storedOrder, accessToken);
   }
 
   res.status(201).json({
@@ -1877,7 +2171,7 @@ app.post('/api/checkout/:id/confirm', asyncHandler(async (req, res) => {
     if (latest?.status !== 'pending_payment') return res.status(409).json({ error: `Order is already ${latest?.status}.` });
     return res.status(402).json({ error: 'Payment could not be verified. The order was not confirmed.' });
   }
-  sendMail(orderConfirmationEmail(latest, accessToken));
+  announceConfirmedOrder(latest, accessToken);
   res.json({ id: latest.id, status: latest.status, invoiceNumber: latest.invoice.number });
 }));
 
@@ -1900,7 +2194,7 @@ app.post('/api/checkout/:id/callback', asyncHandler(async (req, res) => {
 
   if (order.status === 'pending_payment') {
     const { order: latest, confirmed } = await markOrderPaid(order.id, paymentId, signature);
-    if (confirmed) sendMail(orderConfirmationEmail(latest, accessToken));
+    if (confirmed) announceConfirmedOrder(latest, accessToken);
   }
   res.redirect(303, `${frontendOrigin}/order-success?order=${encodeURIComponent(order.id)}&access=${encodeURIComponent(accessToken)}`);
 }));
@@ -2007,6 +2301,12 @@ app.post('/api/orders/:id/requests', asyncHandler(async (req, res) => {
   const request = { type, reason: reason.trim().slice(0, 1000), status: 'pending', requestedAt: new Date().toISOString() };
   const nextOrder = { ...order, [key]: request };
   await pool.query('UPDATE orders SET payload = $1 WHERE id = $2', [nextOrder, req.params.id]);
+  notifyOwner(`New ${type} request for order ${order.id}`, [
+    `${order.customer?.name || 'A customer'} (${order.customer?.email || 'no email'}) asked for a ${type} on order ${order.id} (${formatMoney(order.total)}).`,
+    `Reason: ${request.reason}`,
+    '',
+    `Review it in Admin → Returns & refunds: ${siteUrl('/admin')}`,
+  ]);
   res.status(201).json(request);
 }));
 
@@ -2031,7 +2331,7 @@ app.post('/api/webhooks/razorpay', asyncHandler(async (req, res) => {
   if (!result.rowCount) return res.json({ ignored: true });
 
   const { order, confirmed } = await settleOrderPayment(result.rows[0].id, payment.id, (candidate) => candidate.gatewayOrderId === payment.order_id, { confirmedBy: 'webhook' });
-  if (confirmed) sendMail(orderConfirmationEmail(order, null));
+  if (confirmed) announceConfirmedOrder(order, null);
   else if (order && order.status === 'cancelled' && order.paymentId !== payment.id) console.error(`Razorpay captured payment ${payment.id} for cancelled order ${order.id} — refund it from the Razorpay Dashboard.`);
   res.json({ ok: true });
 }));
@@ -2084,10 +2384,28 @@ const distDirectory = path.join(path.dirname(fileURLToPath(import.meta.url)), '.
 if (fs.existsSync(path.join(distDirectory, 'index.html'))) {
   app.use('/assets', express.static(path.join(distDirectory, 'assets'), { immutable: true, maxAge: '1y' }));
   app.use(express.static(distDirectory, { index: false, maxAge: '1h' }));
-  app.get(/^\/(?!api\/|media\/).*/, (req, res) => {
+  // Link previews (WhatsApp, Instagram, Facebook…) read these tags without
+  // running the app, so while the store is closed the page itself says
+  // "Grand Opening" with the launch card instead of the brand card.
+  const indexHtml = fs.readFileSync(path.join(distDirectory, 'index.html'), 'utf8');
+  const escapeAttr = (value) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  app.get(/^\/(?!api\/|media\/).*/, asyncHandler(async (req, res) => {
     res.setHeader('Cache-Control', 'no-cache');
-    res.sendFile(path.join(distDirectory, 'index.html'));
-  });
+    const launchRow = await pool.query(`SELECT value FROM settings WHERE key = 'launch'`).catch(() => ({ rows: [] }));
+    const launch = launchRow.rows[0]?.value;
+    if (isStoreOpen(launch)) return res.type('html').send(indexHtml);
+    const when = formatLaunchDate(launch);
+    const title = escapeAttr(`Grand Opening on ${when} — ${SITE_CONFIG.name}`);
+    const description = escapeAttr(`${SITE_CONFIG.name} opens its doors on ${when}. Kanjeevaram silks, pattu half-sarees and cinematic couture. Tap to get notified on opening day.`);
+    const html = indexHtml
+      .replace(/og-image\.jpg\?v=\d+/g, 'og-launch.jpg?v=1')
+      .replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`)
+      .replace(/(<meta property="og:title" content=")[^"]*(")/, `$1${title}$2`)
+      .replace(/(<meta property="og:description" content=")[^"]*(")/, `$1${description}$2`)
+      .replace(/(<meta name="description" content=")[^"]*(")/, `$1${description}$2`)
+      .replace(/(<meta property="og:image:alt" content=")[^"]*(")/, `$1${escapeAttr(`${SITE_CONFIG.name} Grand Opening, ${when}`)}$2`);
+    res.type('html').send(html);
+  }));
 }
 
 // Postgres unique-constraint violations (code 23505) are the admin's input

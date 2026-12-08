@@ -57,3 +57,29 @@ test('never lets a discount exceed the subtotal', () => {
   assert.equal(totals.discount, 50);
   assert.equal(totals.total, 0);
 });
+
+import { hasLocationRates, shippingFeeFor, validateShippingRates } from './pricing.js';
+import { COUNTRIES } from './address.js';
+
+const rates = { shippingFee: 100, shippingRates: { IN: { fee: 80, states: { 'Tamil Nadu': 50, Kerala: 0 } }, SG: { fee: 900 } } };
+
+test('state rate beats country rate beats the default fee', () => {
+  assert.equal(shippingFeeFor(rates, { country: 'IN', state: 'Tamil Nadu' }), 50);
+  assert.equal(shippingFeeFor(rates, { country: 'IN', state: 'Kerala' }), 0);
+  assert.equal(shippingFeeFor(rates, { country: 'IN', state: 'Delhi' }), 80);
+  assert.equal(shippingFeeFor(rates, { country: 'SG' }), 900);
+  assert.equal(shippingFeeFor(rates, { country: 'MY', state: 'Johor' }), 100);
+  assert.equal(shippingFeeFor({}, { country: 'IN' }), 0);
+});
+
+test('knows when the address decides the shipping', () => {
+  assert.equal(hasLocationRates(rates), true);
+  assert.equal(hasLocationRates({ shippingFee: 100 }), false);
+  assert.equal(hasLocationRates({ shippingRates: { IN: { fee: null, states: {} } } }), false);
+});
+
+test('validation drops blanks and unknown places, and flags bad fees', () => {
+  const { rates: clean, errors } = validateShippingRates({ IN: { fee: '', states: { 'Tamil Nadu': '45', Atlantis: 5, Kerala: '' } }, XX: { fee: 3 }, SG: { fee: -1 } }, COUNTRIES);
+  assert.deepEqual(clean, { IN: { states: { 'Tamil Nadu': 45 } } });
+  assert.deepEqual(Object.keys(errors), ['shippingRates.SG']);
+});

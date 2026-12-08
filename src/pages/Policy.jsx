@@ -24,7 +24,6 @@ export const POLICY_PAGES = [
 const H2 = ({ id, children }) => <h2 id={id} className="text-2xl font-bold mt-12 mb-4 scroll-mt-24">{children}</h2>;
 const P = ({ children }) => <p className="opacity-80 leading-relaxed mb-4">{children}</p>;
 const UL = ({ items }) => <ul className="list-disc pl-6 space-y-2 opacity-80 leading-relaxed mb-4">{items.map((item, i) => <li key={i}>{item}</li>)}</ul>;
-const Missing = ({ children }) => <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 text-sm">[{children}]</span>;
 
 export default function Policy() {
   const { slug } = useParams();
@@ -46,11 +45,12 @@ export default function Policy() {
   const ctx = {
     name,
     email,
-    phone: business.phone || <Missing>phone number</Missing>,
-    address: business.address || <Missing>registered business address</Missing>,
+    // Details not filled in yet are left out, never shown as placeholders.
+    phone: business.phone?.trim() || null,
+    address: business.address?.trim() || null,
     state: business.state,
     gstin: business.gstin,
-    grievanceName: policy.grievanceName || <Missing>grievance officer’s name</Missing>,
+    grievanceName: policy.grievanceName?.trim() || null,
     returnDays: policy.returnDays,
     dispatchDays: policy.dispatchDays,
     shipping: shippingPromise(pricing, formatCurrency),
@@ -61,7 +61,7 @@ export default function Policy() {
     <Seo path={`/policies/${slug}`} title={page.title} description={`${page.title} for ${name}.`} jsonLd={breadcrumbJsonLd([{ name: 'Home', path: '/' }, { name: page.title, path: `/policies/${slug}` }])} />
     <main className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-20 w-full">
       <nav aria-label="Policies" className="flex flex-wrap gap-x-5 gap-y-2 mb-10 text-sm">
-        {POLICY_PAGES.map((p) => <Link key={p.slug} to={`/policies/${p.slug}`} aria-current={p.slug === slug ? 'page' : undefined} className={p.slug === slug ? 'font-bold underline underline-offset-4' : 'opacity-60 hover:opacity-100'}>{p.title}</Link>)}
+        {POLICY_PAGES.map((p) => <Link key={p.slug} to={`/policies/${p.slug}`} aria-current={p.slug === slug ? 'page' : undefined} className={`inline-flex items-center min-h-[40px] ${p.slug === slug ? 'font-bold underline underline-offset-4' : 'opacity-60 hover:opacity-100'}`}>{p.title}</Link>)}
       </nav>
       <h1 className={`text-4xl md:text-5xl font-bold tracking-tight ${theme.fontHeading}`}>{page.title}</h1>
       <p className="opacity-50 text-sm mt-3">Last updated {LAST_UPDATED}</p>
@@ -77,7 +77,7 @@ export default function Policy() {
 }
 
 function Seller({ name, address, gstin, email, phone }) {
-  return <P><strong>{name}</strong><br /><span className="whitespace-pre-line">{address}</span>{gstin && <><br />GSTIN: {gstin}</>}<br />Email: <a href={`mailto:${email}`} className="underline underline-offset-4">{email}</a><br />Phone: {phone}</P>;
+  return <P><strong>{name}</strong>{address && <><br /><span className="whitespace-pre-line">{address}</span></>}{gstin && <><br />GSTIN: {gstin}</>}<br />Email: <a href={`mailto:${email}`} className="underline underline-offset-4">{email}</a>{phone && <><br />Phone: {phone}</>}</P>;
 }
 
 // Required by the Consumer Protection (E-Commerce) Rules, 2020: a named
@@ -87,7 +87,7 @@ function Grievance({ name, grievanceName, email, phone }) {
   return <section aria-labelledby="grievance" className="mt-16 pt-8 border-t border-current/10">
     <H2 id="grievance">Complaints and grievance officer</H2>
     <P>If something has gone wrong, write to our grievance officer. We acknowledge every complaint within 48 hours and resolve it within one month of receiving it.</P>
-    <P><strong>{grievanceName}</strong>, Grievance Officer, {name}<br />Email: <a href={`mailto:${email}`} className="underline underline-offset-4">{email}</a><br />Phone: {phone}</P>
+    <P>{grievanceName ? <><strong>{grievanceName}</strong>, Grievance Officer, {name}</> : <><strong>Grievance Officer</strong>, {name}</>}<br />Email: <a href={`mailto:${email}`} className="underline underline-offset-4">{email}</a>{phone && <><br />Phone: {phone}</>}</P>
   </section>;
 }
 

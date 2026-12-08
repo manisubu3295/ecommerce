@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Search, X } from 'lucide-react';
+import { Search, SlidersHorizontal, X } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext.jsx';
 import { useCatalog } from '../context/CatalogContext.jsx';
 import ProductCard from '../components/ProductCard.jsx';
@@ -16,6 +16,7 @@ const numberParam = (value) => (value === null || value === '' || Number.isNaN(N
 // and the back button restores it.
 export default function Shop() {
   const { theme } = useTheme();
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const { products: catalog, categories: catalogCategories } = useCatalog();
 
@@ -72,7 +73,7 @@ export default function Shop() {
     search && { label: `“${search}”`, clear: { q: '' } },
   ].filter(Boolean);
 
-  const chip = (active) => `px-3 py-1.5 border text-xs font-bold uppercase tracking-widest transition-colors ${active ? 'text-white border-transparent' : 'border-current/20 hover:border-current'}`;
+  const chip = (active) => `min-h-[40px] min-w-[44px] px-3 py-1.5 border text-xs font-bold uppercase tracking-widest transition-colors ${active ? 'text-white border-transparent' : 'border-current/20 hover:border-current'}`;
 
   return (
     <>
@@ -94,7 +95,7 @@ export default function Shop() {
           </p>
         </div>
 
-        <div className="flex flex-col sm:flex-row gap-4 mb-6">
+        <div className="flex flex-col sm:flex-row gap-3 sm:gap-4 mb-6">
           <div className="relative flex-1 max-w-md">
             <Search size={18} className="absolute left-4 top-1/2 -translate-y-1/2 opacity-40 pointer-events-none" />
             <input
@@ -106,15 +107,21 @@ export default function Shop() {
               className="w-full pl-11 pr-4 py-3 bg-transparent border border-current/20 focus:border-current outline-none text-sm"
             />
           </div>
-          <div>
+          {/* Phones: a Filters button beside Sort; the category list and the
+              size/colour/price filters open below it. */}
+          <div className="grid grid-cols-2 gap-3 sm:contents">
+          <button type="button" onClick={() => setFiltersOpen((open) => !open)} aria-expanded={filtersOpen} aria-controls="shop-filters" className="sm:hidden inline-flex items-center justify-center gap-2 px-4 py-3 border border-current/20 text-xs font-bold uppercase tracking-widest">
+            <SlidersHorizontal size={15} /> Filters{activeFilters.length ? ` (${activeFilters.length})` : ''}
+          </button>
+          <div className={`${filtersOpen ? 'col-span-2' : 'hidden'} order-3 sm:order-none sm:block`}>
             <label htmlFor="category-filter" className="sr-only">Filter by category</label>
-            <select id="category-filter" value={category} onChange={(event) => update({ category: event.target.value === 'All' ? '' : event.target.value })} className="w-full sm:w-56 px-4 py-3 border border-current/20 focus:border-current outline-none text-xs font-bold tracking-widest uppercase" style={{ backgroundColor: theme.bgColor, color: theme.textColor }}>
+            <select id="category-filter" value={category} onChange={(event) => update({ category: event.target.value === 'All' ? '' : event.target.value })} className="w-full sm:w-56 px-3 sm:px-4 py-3 border border-current/20 focus:border-current outline-none text-xs font-semibold sm:font-bold sm:tracking-widest sm:uppercase" style={{ backgroundColor: theme.bgColor, color: theme.textColor }}>
               {categories.map((cat) => <option key={cat} value={cat}>{cat}</option>)}
             </select>
           </div>
           <div>
             <label htmlFor="sort-filter" className="sr-only">Sort by</label>
-            <select id="sort-filter" value={sort} onChange={(event) => update({ sort: event.target.value === 'relevance' ? '' : event.target.value })} className="w-full sm:w-56 px-4 py-3 border border-current/20 focus:border-current outline-none text-xs font-bold tracking-widest uppercase" style={{ backgroundColor: theme.bgColor, color: theme.textColor }}>
+            <select id="sort-filter" value={sort} onChange={(event) => update({ sort: event.target.value === 'relevance' ? '' : event.target.value })} className="w-full sm:w-56 px-3 sm:px-4 py-3 border border-current/20 focus:border-current outline-none text-xs font-semibold sm:font-bold sm:tracking-widest sm:uppercase" style={{ backgroundColor: theme.bgColor, color: theme.textColor }}>
               <option value="relevance">Sort: Relevance</option>
               <option value="newest">Sort: Newest</option>
               <option value="price-asc">Sort: Price, Low to High</option>
@@ -122,9 +129,10 @@ export default function Shop() {
               <option value="rating">Sort: Top Rated</option>
             </select>
           </div>
+          </div>
         </div>
 
-        <div className="border-y border-current/10 py-5 mb-8 space-y-4">
+        <div id="shop-filters" className={`${filtersOpen ? '' : 'hidden'} sm:block border-y border-current/10 py-5 mb-8 space-y-4`}>
           {facets.sizes.length > 0 && <fieldset className="flex flex-wrap items-center gap-2">
             <legend className="sr-only">Size</legend>
             <span className="text-xs font-bold uppercase tracking-widest opacity-60 w-16" aria-hidden="true">Size</span>
@@ -160,7 +168,7 @@ export default function Shop() {
         ) : (
           <>
             <div ref={gridTopRef} className="scroll-mt-28" />
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-16">
+            <div className="grid grid-cols-2 lg:grid-cols-3 gap-x-3 gap-y-10 sm:gap-x-8 sm:gap-y-16">
               {visible.map((product) => <ProductCard key={product.id} product={product} />)}
             </div>
             <div className="mt-16 flex flex-col items-center gap-4">
